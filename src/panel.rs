@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use parking_lot::Mutex;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 
-use crate::file_item::{read_directory, read_directory_recursive_streaming, FileItem};
+use crate::file_item::{read_directory, read_directory_recursive_streaming, FileItem, LinkLookups};
 use crate::sort::{sort_entries, SortKey, SortOrder};
 
 /// Display width of a character (2 for CJK/fullwidth, 1 otherwise).
@@ -44,6 +44,45 @@ fn str_display_width(s: &str) -> usize {
 
 /// Truncate a string in the middle with "…" using actual pixel widths from font metrics.
 /// `glyph_w` measures the pixel width of a single character in the target font.
+/// How far below a row's centre line text is placed by its baseline, in em.
+const BASELINE_BELOW_CENTER_EM: f32 = 0.35;
+
+/// Paint one line of list text vertically centred on `y_center`, with `x` its
+/// left edge (`Align::LEFT`) or right edge (`Align::RIGHT`).
+///
+/// `Align2::*_CENTER` centres the font's line box, which centres the glyphs
+/// only when the font's ascent and descent are balanced. On Linux the font
+/// comes from fontconfig, and some fonts have a line box far taller than their
+/// glyphs (IBM Plex Sans JP: 2 em, with the baseline 0.88 em from the top): the
+/// text sat half a row high and the first row was cut off. A baseline 0.35 em
+/// below the centre line centres cap-height text in any font; with Meiryo it
+/// lands within half a pixel of the line-box centre.
+fn paint_row_text(
+    painter: &egui::Painter,
+    x: f32,
+    align: egui::Align,
+    y_center: f32,
+    text: &str,
+    font_id: &egui::FontId,
+    color: egui::Color32,
+) {
+    let galley = painter.layout_no_wrap(text.to_owned(), font_id.clone(), color);
+    let Some(baseline) = galley
+        .rows
+        .first()
+        .and_then(|row| Some(row.pos.y + row.row.glyphs.first()?.pos.y))
+    else {
+        return; // nothing to draw
+    };
+    let left = match align {
+        egui::Align::Max => x - galley.size().x,
+        _ => x,
+    };
+    let top = y_center + font_id.size * BASELINE_BELOW_CENTER_EM - baseline;
+    let pos = egui::emath::GuiRounding::round_to_pixels(egui::pos2(left, top), painter.pixels_per_point());
+    painter.galley(pos, galley, color);
+}
+
 fn truncate_middle_px(s: &str, max_px: f32, glyph_w: impl Fn(char) -> f32) -> String {
     let total: f32 = s.chars().map(|c| glyph_w(c)).sum();
     if total <= max_px {
@@ -129,10 +168,13 @@ fn truncate_middle(s: &str, max_width: usize) -> String {
 }
 
 /// Check if any file entry's size on disk differs from the in-memory value.
-/// Uses `symlink_metadata` (fresh stat call per file) to bypass any directory cache.
+/// Uses `symlink_metadata` (fresh lstat call per file) to bypass any directory
+/// cache. Symlinks are skipped: their listed size is the target's, and this
+/// runs on the UI thread every 2 s, where stat()ing through a link would block
+/// for as long as the filesystem it points into does.
 fn any_entry_size_changed(entries: &[FileItem]) -> bool {
     for item in entries {
-        if item.name == ".." || item.is_dir {
+        if item.name == ".." || item.is_dir || item.is_special || item.is_symlink {
             continue;
         }
         let Ok(meta) = item.path.symlink_metadata() else {
@@ -184,6 +226,43 @@ pub struct FilePanel {
     pub cursor_full_name: Option<String>,
     /// Set by UI events (sort click, filter Enter) that need preview update but lack ctx.
     pub preview_needs_update: bool,
+    /// Symlinks of the listing described by their targets, looked up off the
+    /// UI thread and applied by `apply_resolved_links`.
+    link_lookups: LinkLookups,
+    /// For background lookups started without a ctx at hand (set by `ui`).
+    repaint_ctx: Option<egui::Context>,
+}
+
+/// How long a directory load waits for its symlinks' targets before it shows
+/// the listing without the rest (applied as they arrive).
+const LINK_WAIT: Duration = Duration::from_millis(200);
+
+fn symlink_paths(entries: &[FileItem]) -> Vec<PathBuf> {
+    entries.iter().filter(|e| e.is_symlink).map(|e| e.path.clone()).collect()
+}
+
+/// On a directory loader thread: look up the targets of the listing's
+/// symlinks, waiting up to `LINK_WAIT` so that the listing normally appears
+/// with them (`check_loading_complete` applies what has arrived).
+fn wait_for_link_targets(entries: &[FileItem], lookups: &LinkLookups, repaint: &egui::Context) {
+    let done = lookups.start(symlink_paths(entries), Some(repaint.clone()));
+    let _ = done.recv_timeout(LINK_WAIT);
+}
+
+/// Give the symlinks of a fresh (lstat) listing what `old` knew about their
+/// targets, so a re-read does not flash them back to the links' own data.
+/// A link `old` had not resolved yet stays unresolved.
+fn keep_link_targets(entries: &mut [FileItem], old: &[FileItem]) {
+    let known: HashMap<&Path, &FileItem> = old
+        .iter()
+        .filter(|e| e.is_symlink && e.resolved)
+        .map(|e| (e.path.as_path(), e))
+        .collect();
+    for entry in entries.iter_mut().filter(|e| e.is_symlink) {
+        if let Some(&prev) = known.get(entry.path.as_path()) {
+            *entry = prev.clone();
+        }
+    }
 }
 
 impl FilePanel {
@@ -224,6 +303,8 @@ impl FilePanel {
             cached_headers: None,
             cursor_full_name: None,
             preview_needs_update: false,
+            link_lookups: LinkLookups::default(),
+            repaint_ctx: None,
         };
         panel.refresh();
         panel
@@ -280,7 +361,9 @@ impl FilePanel {
             }
             return;
         }
+        let old = std::mem::take(&mut self.entries);
         self.entries = read_directory(&self.current_dir);
+        keep_link_targets(&mut self.entries, &old);
         sort_entries(&mut self.entries, self.sort_key, self.sort_order);
         self.rebuild_filter();
         self.selected.clear();
@@ -288,6 +371,69 @@ impl FilePanel {
             self.cursor = self.visible_count().saturating_sub(1);
         }
         self.update_dir_mtime();
+        self.look_up_link_targets();
+    }
+
+    /// After a synchronous re-read (which lists symlinks by themselves), look
+    /// up their targets in the background: all of them, to see a changed
+    /// target, except those whose lookup is still running. A link into an
+    /// unreachable mount keeps its lookup stuck, and starting another on
+    /// every refresh would pile up stuck threads.
+    fn look_up_link_targets(&self) {
+        self.link_lookups.start(symlink_paths(&self.entries), self.repaint_ctx.clone());
+    }
+
+    /// Put the symlink targets looked up in the background into the listing,
+    /// keeping the cursor and the selection on the same names. Returns true if
+    /// any entry changed.
+    fn apply_resolved_links(&mut self) -> bool {
+        let resolved = self.link_lookups.take_results();
+        let mut resolved: HashMap<PathBuf, FileItem> =
+            resolved.into_iter().map(|item| (item.path.clone(), item)).collect();
+        // Lookups for a directory the panel has since left match nothing
+        if !self.entries.iter().any(|e| e.is_symlink && resolved.contains_key(&e.path)) {
+            return false;
+        }
+        self.update_entries_keeping_cursor(|entries| {
+            for entry in entries.iter_mut().filter(|e| e.is_symlink) {
+                if let Some(item) = resolved.remove(&entry.path) {
+                    *entry = item;
+                }
+            }
+        });
+        true
+    }
+
+    /// Change the listing with `update`, then re-sort and re-filter it with
+    /// the cursor and the selection kept on the same names.
+    fn update_entries_keeping_cursor(&mut self, update: impl FnOnce(&mut Vec<FileItem>)) {
+        let cursor_name = self.current_entry().map(|e| e.name.clone());
+        let selected_names: HashSet<String> = self
+            .selected
+            .iter()
+            .filter_map(|&idx| self.entries.get(idx).map(|e| e.name.clone()))
+            .collect();
+
+        update(&mut self.entries);
+        sort_entries(&mut self.entries, self.sort_key, self.sort_order);
+        self.rebuild_filter();
+
+        // Restore selection by filename
+        self.selected.clear();
+        if !selected_names.is_empty() {
+            for &idx in &self.filtered_indices {
+                if selected_names.contains(&self.entries[idx].name) {
+                    self.selected.insert(idx);
+                }
+            }
+        }
+
+        // Restore cursor position by filename
+        if let Some(idx) = cursor_name.and_then(|name| self.find_visible_by_name(&name)) {
+            self.cursor = idx;
+        } else if self.cursor >= self.visible_count() {
+            self.cursor = self.visible_count().saturating_sub(1);
+        }
     }
 
     fn rebuild_filter(&mut self) {
@@ -496,9 +642,11 @@ impl FilePanel {
 
         let generation = self.loading_generation;
         let result = Arc::clone(&self.loading_result);
+        let links = self.link_lookups.clone();
         let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
             let entries = read_directory(&dir);
+            wait_for_link_targets(&entries, &links, &repaint_ctx);
             *result.lock() = Some((generation, entries, None));
             repaint_ctx.request_repaint();
         });
@@ -523,10 +671,12 @@ impl FilePanel {
 
         let generation = self.loading_generation;
         let result = Arc::clone(&self.loading_result);
+        let links = self.link_lookups.clone();
         let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
             let dir = resolver();
             let entries = read_directory(&dir);
+            wait_for_link_targets(&entries, &links, &repaint_ctx);
             *result.lock() = Some((generation, entries, Some(dir)));
             repaint_ctx.request_repaint();
         });
@@ -634,6 +784,8 @@ impl FilePanel {
             if let Some(idx) = restored {
                 self.cursor = idx;
             }
+            // Symlink targets the loader looked up while it waited
+            self.apply_resolved_links();
             self.is_loading = false;
             self.update_dir_mtime();
             return true;
@@ -649,15 +801,17 @@ impl FilePanel {
         self.last_dir_check = Instant::now();
     }
 
-    /// Check if the directory has changed and auto-refresh if needed.
+    /// Check if the directory has changed and auto-refresh if needed, and
+    /// apply symlink targets looked up in the background.
     /// Preserves cursor position and selection by filename.
-    /// Returns true if a refresh was performed.
+    /// Returns true if the listing changed.
     pub fn check_auto_refresh(&mut self) -> bool {
         if self.is_loading || self.recursive_filter {
             return false;
         }
+        let links_applied = self.apply_resolved_links();
         if self.last_dir_check.elapsed() < std::time::Duration::from_secs(2) {
-            return false;
+            return links_applied;
         }
         self.last_dir_check = Instant::now();
 
@@ -668,45 +822,18 @@ impl FilePanel {
             // Directory mtime unchanged (no file add/remove).
             // Check if any file's on-disk size differs from our in-memory entries.
             if !any_entry_size_changed(&self.entries) {
-                return false;
+                return links_applied;
             }
         }
         self.last_dir_modified = current_mtime;
 
-        // Save cursor and selection by filename
-        let cursor_name = self.current_entry().map(|e| e.name.clone());
-        let selected_names: HashSet<String> = self
-            .selected
-            .iter()
-            .filter_map(|&idx| self.entries.get(idx).map(|e| e.name.clone()))
-            .collect();
-
-        self.entries = read_directory(&self.current_dir);
-        sort_entries(&mut self.entries, self.sort_key, self.sort_order);
-        self.rebuild_filter();
-
-        // Restore selection by filename
-        self.selected.clear();
-        if !selected_names.is_empty() {
-            for &idx in &self.filtered_indices {
-                if selected_names.contains(&self.entries[idx].name) {
-                    self.selected.insert(idx);
-                }
-            }
-        }
-
-        // Restore cursor position by filename
-        if let Some(name) = cursor_name {
-            for (i, &idx) in self.filtered_indices.iter().enumerate() {
-                if self.entries[idx].name == name {
-                    self.cursor = i;
-                    return true;
-                }
-            }
-        }
-        if self.cursor >= self.visible_count() {
-            self.cursor = self.visible_count().saturating_sub(1);
-        }
+        let dir = self.current_dir.clone();
+        self.update_entries_keeping_cursor(|entries| {
+            let old = std::mem::take(entries);
+            *entries = read_directory(&dir);
+            keep_link_targets(entries, &old);
+        });
+        self.look_up_link_targets();
         true
     }
 
@@ -784,6 +911,9 @@ impl FilePanel {
         id_salt: &str,
     ) {
         let panel_id = egui::Id::new(id_salt);
+        if self.repaint_ctx.is_none() {
+            self.repaint_ctx = Some(ui.ctx().clone());
+        }
 
         // Current path (truncated to available width)
         // In recursive mode, show selected file's full path instead
@@ -894,28 +1024,29 @@ impl FilePanel {
         let size_rect = egui::Rect::from_min_size(egui::pos2(x0 + name_w + ext_w, hdr_rect.min.y), egui::vec2(size_w, hdr_h));
         let date_rect = egui::Rect::from_min_size(egui::pos2(date_x, hdr_rect.min.y), egui::vec2(date_w, hdr_h));
 
-        if ui.interact(name_rect, ui.id().with("sort_name"), egui::Sense::click()).clicked() {
+        // Salted per panel: egui gives both `columns` children the same ui.id(),
+        // and with shared ids a click on the right header sorted both panels
+        // while the left header did nothing
+        if ui.interact(name_rect, panel_id.with("sort_name"), egui::Sense::click()).clicked() {
             sort_clicked = Some(SortKey::Name);
         }
-        if ui.interact(ext_rect, ui.id().with("sort_ext"), egui::Sense::click()).clicked() {
+        if ui.interact(ext_rect, panel_id.with("sort_ext"), egui::Sense::click()).clicked() {
             sort_clicked = Some(SortKey::Extension);
         }
-        if ui.interact(size_rect, ui.id().with("sort_size"), egui::Sense::click()).clicked() {
+        if ui.interact(size_rect, panel_id.with("sort_size"), egui::Sense::click()).clicked() {
             sort_clicked = Some(SortKey::Size);
         }
-        if ui.interact(date_rect, ui.id().with("sort_date"), egui::Sense::click()).clicked() {
+        if ui.interact(date_rect, panel_id.with("sort_date"), egui::Sense::click()).clicked() {
             sort_clicked = Some(SortKey::Date);
         }
 
         // Render header text at exact data column positions (cached, no per-frame alloc)
-        ui.painter().text(egui::pos2(x0, y), egui::Align2::LEFT_CENTER,
-            &headers[0], font_id.clone(), strong_color);
-        ui.painter().text(egui::pos2(ext_x, y), egui::Align2::LEFT_CENTER,
-            &headers[1], font_id.clone(), strong_color);
-        ui.painter().text(egui::pos2(size_right_x, y), egui::Align2::RIGHT_CENTER,
-            &headers[2], font_id.clone(), strong_color);
-        ui.painter().text(egui::pos2(date_x, y), egui::Align2::LEFT_CENTER,
-            &headers[3], font_id.clone(), strong_color);
+        let painter = ui.painter();
+        let (left, right) = (egui::Align::LEFT, egui::Align::RIGHT);
+        paint_row_text(painter, x0, left, y, &headers[0], &font_id, strong_color);
+        paint_row_text(painter, ext_x, left, y, &headers[1], &font_id, strong_color);
+        paint_row_text(painter, size_right_x, right, y, &headers[2], &font_id, strong_color);
+        paint_row_text(painter, date_x, left, y, &headers[3], &font_id, strong_color);
 
         if let Some(key) = sort_clicked {
             self.set_sort(key);
@@ -1025,13 +1156,8 @@ impl FilePanel {
                     let date_x = x0 + name_w + ext_w + size_w + col_pad;
 
                     // Name column (left-aligned)
-                    ui.painter().text(
-                        egui::pos2(x0, y_center),
-                        egui::Align2::LEFT_CENTER,
-                        &name_text,
-                        font_id.clone(),
-                        text_color,
-                    );
+                    let (left, right) = (egui::Align::LEFT, egui::Align::RIGHT);
+                    paint_row_text(ui.painter(), x0, left, y_center, &name_text, &font_id, text_color);
 
                     // Ext column (left-aligned, shows <DIR> for directories)
                     let (ext_text, ext_truncated) = truncate_end_px(entry.formatted_ext(), ext_w - col_pad, |c| {
@@ -1040,31 +1166,13 @@ impl FilePanel {
                     if is_cursor && (name_truncated || ext_truncated) {
                         cursor_full_name = Some(entry.name.clone());
                     }
-                    ui.painter().text(
-                        egui::pos2(ext_x, y_center),
-                        egui::Align2::LEFT_CENTER,
-                        &ext_text,
-                        font_id.clone(),
-                        text_color,
-                    );
+                    paint_row_text(ui.painter(), ext_x, left, y_center, &ext_text, &font_id, text_color);
 
                     // Size column (right-aligned)
-                    ui.painter().text(
-                        egui::pos2(size_right_x, y_center),
-                        egui::Align2::RIGHT_CENTER,
-                        entry.formatted_size(),
-                        font_id.clone(),
-                        text_color,
-                    );
+                    paint_row_text(ui.painter(), size_right_x, right, y_center, entry.formatted_size(), &font_id, text_color);
 
                     // Date column (left-aligned)
-                    ui.painter().text(
-                        egui::pos2(date_x, y_center),
-                        egui::Align2::LEFT_CENTER,
-                        entry.formatted_date(),
-                        font_id.clone(),
-                        text_color,
-                    );
+                    paint_row_text(ui.painter(), date_x, left, y_center, entry.formatted_date(), &font_id, text_color);
 
                     // Advance layout (click to move cursor, drag for OLE drag-and-drop)
                     let response = ui.allocate_rect(row_rect, egui::Sense::click_and_drag());
@@ -1133,6 +1241,9 @@ mod tests {
             size: 100,
             modified: None,
             is_dir: false,
+            is_symlink: false,
+            is_special: false,
+            resolved: true,
             is_hidden: false,
             extension: String::new(),
             cached_size: String::new(),
@@ -1147,6 +1258,9 @@ mod tests {
             size: 100,
             modified: None,
             is_dir: false,
+            is_symlink: false,
+            is_special: false,
+            resolved: true,
             is_hidden: true,
             extension: String::new(),
             cached_size: String::new(),
@@ -1193,6 +1307,8 @@ mod tests {
             forward_stack: Vec::new(),
             cursor_full_name: None,
             preview_needs_update: false,
+            link_lookups: LinkLookups::default(),
+            repaint_ctx: None,
         };
         panel.rebuild_filter();
         panel
@@ -1452,5 +1568,246 @@ mod tests {
         assert!(any_entry_size_changed(&entries), "should detect size change");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── symlinks are never followed on the UI thread ──
+
+    /// An empty scratch directory for one test.
+    #[cfg(unix)]
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("f2filer-panel-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    fn entry<'a>(panel: &'a FilePanel, name: &str) -> &'a FileItem {
+        panel.entries.iter().find(|e| e.name == name).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn size_poll_does_not_follow_links() {
+        let dir = scratch_dir("size-poll-link");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "hello").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("link.txt")).unwrap();
+        // The link as the listing shows it once resolved: with its target's size
+        let link = FileItem::from_path(&dir.join("link.txt")).unwrap();
+        assert_eq!(link.size, 5);
+
+        // The target growing is only visible by stat()ing through the link,
+        // which the UI-thread poll must never do
+        std::fs::write(&target, "hello world - bigger").unwrap();
+        assert!(!any_entry_size_changed(&[link]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loaded_listing_has_link_targets() {
+        let dir = scratch_dir("load-links");
+        std::fs::create_dir(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("dirlink")).unwrap();
+        let ctx = egui::Context::default();
+        let mut panel = FilePanel::new(std::env::temp_dir());
+        panel.navigate_to(dir.clone(), &ctx);
+        assert!(wait_until(|| panel.check_loading_complete()));
+
+        let link = entry(&panel, "dirlink");
+        assert!(link.is_symlink && link.is_dir, "a link to a directory lists as one");
+
+        // A synchronous refresh re-lists with lstat only, keeping what is
+        // already known about the link
+        panel.refresh();
+        let link = entry(&panel, "dirlink");
+        assert!(link.is_symlink && link.is_dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_link_is_resolved_in_the_background_keeping_the_cursor() {
+        let dir = scratch_dir("refresh-links");
+        std::fs::create_dir(dir.join("real")).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        std::fs::write(dir.join("z.txt"), "x").unwrap();
+        let mut panel = FilePanel::new(dir.clone());
+        // A link appears (e.g. copied in) and the panel refreshes
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("m-link")).unwrap();
+        panel.refresh();
+        assert!(!entry(&panel, "m-link").is_dir, "refresh() itself must not stat the link's target");
+        panel.cursor = panel.find_visible_by_name("z.txt").unwrap();
+        panel.selected.insert(panel.real_index(panel.find_visible_by_name("a.txt").unwrap()).unwrap());
+
+        // Its target is described once the background lookup is applied
+        assert!(wait_until(|| {
+            panel.check_auto_refresh();
+            entry(&panel, "m-link").is_dir
+        }));
+        // Now sorted among the directories, with cursor and selection on the same names
+        assert_eq!(panel.current_entry().unwrap().name, "z.txt");
+        let names: Vec<String> = panel.get_operation_targets().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["a.txt"]);
+        let order: Vec<&str> = (0..panel.visible_count()).map(|i| panel.visible_entry(i).unwrap().name.as_str()).collect();
+        assert_eq!(order, ["m-link", "real", "a.txt", "z.txt"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reread_keeps_only_link_targets_that_were_looked_up() {
+        let link = |name: &str, resolved: bool, size: u64| FileItem {
+            is_symlink: true,
+            is_dir: resolved,
+            resolved,
+            size,
+            ..make_item(name, &format!("/d/{name}"))
+        };
+        let old = [link("known", true, 0), link("starved", false, 10)];
+        let mut entries = vec![link("known", false, 20), link("starved", false, 20)];
+        keep_link_targets(&mut entries, &old);
+        assert!(entries[0].resolved && entries[0].is_dir);
+        // A link whose lookup never got to run stays unknown (and is looked up again)
+        assert!(!entries[1].resolved);
+        assert_eq!(entries[1].size, 20, "the fresh lstat, not the old one");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_looks_up_a_link_left_unresolved() {
+        let dir = scratch_dir("refresh-unresolved");
+        std::fs::create_dir(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("dirlink")).unwrap();
+        let mut panel = FilePanel::new(dir.clone());
+        assert!(wait_until(|| {
+            panel.check_auto_refresh();
+            entry(&panel, "dirlink").is_dir
+        }));
+        // As a lookup that never ran (held up behind a stuck one) leaves it
+        let idx = panel.entries.iter().position(|e| e.name == "dirlink").unwrap();
+        panel.entries[idx] = FileItem::from_path_unresolved(&dir.join("dirlink")).unwrap();
+
+        panel.refresh();
+        assert!(!entry(&panel, "dirlink").resolved);
+        assert!(wait_until(|| {
+            panel.check_auto_refresh();
+            entry(&panel, "dirlink").is_dir
+        }), "the refresh did not look the link up again");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Experiment with a real unreachable mount (needs FUSE, so not run by
+    /// default). With a directory D holding `a_dead -> MNT/x`,
+    /// `b_ok -> D/real` and the directory `real`, where MNT is
+    /// `bindfs --no-allow-other SRC MNT` whose daemon got `kill -STOP`:
+    ///   F2FILER_HUNG_LINK_DIR=D cargo test hung_link -- --ignored --nocapture
+    /// then `kill -CONT` the daemon and `fusermount3 -u MNT`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn hung_link_does_not_hold_up_the_others() {
+        let Some(dir) = std::env::var_os("F2FILER_HUNG_LINK_DIR") else { return };
+        let dir = PathBuf::from(dir);
+        let ctx = egui::Context::default();
+        let elsewhere = scratch_dir("hung-elsewhere");
+        let mut panel = FilePanel::new(elsewhere.clone());
+        panel.navigate_to(dir.clone(), &ctx);
+        assert!(wait_until(|| panel.check_loading_complete()));
+        assert!(wait_until(|| {
+            panel.check_auto_refresh();
+            entry(&panel, "b_ok").is_dir
+        }), "the healthy link was held up by the stuck one");
+        assert!(!entry(&panel, "a_dead").resolved);
+
+        // Re-reads (the directory changing) keep it so, and do not start
+        // another lookup of the stuck link each time
+        for _ in 0..3 {
+            panel.refresh();
+            assert!(wait_until(|| {
+                panel.check_auto_refresh();
+                entry(&panel, "b_ok").is_dir
+            }));
+            assert!(!entry(&panel, "a_dead").resolved);
+        }
+        // One stuck lookup for each link into the mount (a_dead, maybe more)
+        let stuck = panel.entries.iter().filter(|e| e.is_symlink && !e.resolved).count();
+        assert!(wait_until(|| panel.link_lookups.in_flight() == stuck));
+        // Leaving and coming back does not either
+        panel.navigate_to(elsewhere.clone(), &ctx);
+        assert!(wait_until(|| panel.check_loading_complete()));
+        panel.navigate_to(dir.clone(), &ctx);
+        assert!(wait_until(|| panel.check_loading_complete()));
+        assert!(entry(&panel, "b_ok").is_dir && !entry(&panel, "a_dead").resolved);
+        assert_eq!(panel.link_lookups.in_flight(), stuck);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    // ── column headers ──
+
+    #[test]
+    fn header_click_sorts_only_its_own_panel() {
+        let ctx = egui::Context::default();
+        let items = || vec![make_item("a", "/r/a"), make_item("b", "/r/b")];
+        let mut left = make_recursive_panel(items());
+        let mut right = make_recursive_panel(items());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 600.0));
+        // Laid out like F2App: two columns, each panel inside a frame
+        let frame = |events: Vec<egui::Event>, left: &mut FilePanel, right: &mut FilePanel| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.columns(2, |cols| {
+                        egui::Frame::default().show(&mut cols[0], |ui| left.ui(ui, true, "left_panel"));
+                        egui::Frame::default().show(&mut cols[1], |ui| right.ui(ui, false, "right_panel"));
+                    });
+                });
+            });
+        };
+        frame(vec![], &mut left, &mut right);
+
+        // Click down a panel's Name column until either panel's sort changes
+        let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click_name_header = |x: f32, left: &mut FilePanel, right: &mut FilePanel| {
+            for y in (0..200).step_by(4) {
+                let pos = egui::pos2(x, y as f32);
+                frame(vec![egui::Event::PointerMoved(pos)], left, right);
+                frame(vec![click(pos, true)], left, right);
+                frame(vec![click(pos, false)], left, right);
+                if left.sort_order == SortOrder::Descending || right.sort_order == SortOrder::Descending {
+                    return;
+                }
+            }
+        };
+
+        click_name_header(640.0, &mut left, &mut right);
+        assert_eq!(right.sort_order, SortOrder::Descending, "the right header did not sort");
+        assert_eq!(left.sort_order, SortOrder::Ascending, "the right header sorted the left panel too");
+
+        right.set_sort(SortKey::Name); // back to ascending
+        click_name_header(40.0, &mut left, &mut right);
+        assert_eq!(left.sort_order, SortOrder::Descending, "the left header did not sort");
+        assert_eq!(right.sort_order, SortOrder::Ascending, "the left header sorted the right panel too");
     }
 }

@@ -15,6 +15,10 @@ mod keyboard;
 mod panel;
 #[cfg(windows)]
 mod shell;
+// Same interface as the Windows shell integration, built on freedesktop conventions
+#[cfg(not(windows))]
+#[path = "shell_unix.rs"]
+mod shell;
 mod sort;
 mod undo;
 mod archive_viewer;
@@ -22,6 +26,10 @@ mod audio_viewer;
 mod image_viewer;
 mod video_viewer;
 mod viewer;
+#[cfg(not(windows))]
+mod xdg;
+#[cfg(target_os = "linux")]
+mod wayland_drag;
 
 use app::F2App;
 use config::Config;
@@ -42,6 +50,8 @@ fn main() -> eframe::Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_min_inner_size([800.0, 400.0])
         .with_title("f2filer")
+        // Wayland app_id / X11 WM_CLASS: lets the desktop match f2filer.desktop and its icon
+        .with_app_id("f2filer")
         .with_icon(icon)
         .with_drag_and_drop(true);
 
@@ -55,10 +65,23 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_position([x, y]);
     }
 
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)] // only the Linux backend switch modifies it
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+
+    // winit picks Wayland whenever WAYLAND_DISPLAY is set, and its Wayland
+    // backend has no drag-and-drop: files dropped from other apps never
+    // arrive. F2FILER_X11=1 runs through XWayland instead, where they do.
+    // (Unsetting WAYLAND_DISPLAY would leak into every program f2filer opens.)
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("F2FILER_X11").is_some_and(|v| v == "1") {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }));
+    }
 
     eframe::run_native(
         "f2filer",

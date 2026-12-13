@@ -152,11 +152,25 @@ impl Config {
         let path = Self::config_path();
         let tmp_path = path.with_extension("json.tmp");
         if let Ok(data) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp_path, &data).is_ok() {
+            if write_private(&tmp_path, data.as_bytes()).is_ok() {
                 std::fs::rename(&tmp_path, &path).ok();
             }
         }
     }
+}
+
+/// Write a file only the owner can read: the config records every directory
+/// visited. On Unix a plain `fs::write` would create it world-readable (0644).
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(data)
 }
 
 #[cfg(test)]
@@ -262,8 +276,8 @@ fn dirs_config_dir() -> std::path::PathBuf {
     }
     #[cfg(not(windows))]
     {
-        if let Ok(home) = std::env::var("HOME") {
-            return std::path::PathBuf::from(home).join(".config");
+        if let Some(dir) = crate::xdg::config_home() {
+            return dir;
         }
     }
     std::path::PathBuf::from(".")

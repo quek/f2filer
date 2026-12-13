@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
@@ -15,7 +16,10 @@ pub struct ArchivePreview {
 }
 
 impl ArchivePreview {
-    pub fn load(path: &Path) -> Option<Self> {
+    /// List the archive at `path`. Blocking file I/O (a compressed tar is
+    /// read to its end): call it off the UI thread. Gives up, returning None,
+    /// once `cancel` is set.
+    pub fn load(path: &Path, cancel: &AtomicBool) -> Option<Self> {
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -29,9 +33,9 @@ impl ArchivePreview {
         let content = if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz")
             || name_lower.ends_with(".tar.xz") || name_lower.ends_with(".txz")
             || name_lower.ends_with(".tar") {
-            list_tar_contents(path)?
+            list_tar_contents(path, cancel)?
         } else {
-            list_zip_contents(path)?
+            list_zip_contents(path, cancel)?
         };
 
         Some(ArchivePreview { title, content })
@@ -70,7 +74,7 @@ pub fn is_archive_file(path: &Path) -> bool {
     name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tar.xz")
 }
 
-fn list_zip_contents(path: &Path) -> Option<String> {
+fn list_zip_contents(path: &Path, cancel: &AtomicBool) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
 
@@ -80,6 +84,9 @@ fn list_zip_contents(path: &Path) -> Option<String> {
 
     let display_count = file_count.min(MAX_ARCHIVE_ENTRIES);
     for i in 0..display_count {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let entry = archive.by_index(i).ok()?;
         let name = decode_zip_entry_name(&entry);
         let size = entry.size();
@@ -128,7 +135,7 @@ fn list_zip_contents(path: &Path) -> Option<String> {
     Some(result)
 }
 
-fn list_tar_contents(path: &Path) -> Option<String> {
+fn list_tar_contents(path: &Path, cancel: &AtomicBool) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
 
     let name_lower = path
@@ -157,6 +164,9 @@ fn list_tar_contents(path: &Path) -> Option<String> {
 
     let mut truncated = false;
     for entry_result in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let Ok(entry) = entry_result else { continue };
         let Ok(entry_path) = entry.path().map(|p| p.to_string_lossy().to_string()) else { continue };
 
@@ -208,4 +218,27 @@ fn list_tar_contents(path: &Path) -> Option<String> {
     }
 
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_abandoned_listing_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&path).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_cksum();
+        builder.append_data(&mut header, "hello.txt", &b"hello"[..]).unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+
+        let preview = ArchivePreview::load(&path, &AtomicBool::new(false)).unwrap();
+        assert!(preview.content.contains("hello.txt"));
+        // Set once the cursor has moved on: the listing is not finished
+        assert!(ArchivePreview::load(&path, &AtomicBool::new(true)).is_none());
+    }
 }

@@ -13,6 +13,8 @@ pub struct TextPreview {
 }
 
 impl TextPreview {
+    /// Blocking file I/O, through a symlink into whatever filesystem it
+    /// points to: call it off the UI thread.
     pub fn load(path: &Path) -> Option<Self> {
         let (content, truncated) = read_text_file(path)?;
         let title = path
@@ -43,13 +45,19 @@ impl TextPreview {
 }
 
 fn read_text_file(path: &Path) -> Option<(String, bool)> {
+    // Regular files only: open() on a FIFO blocks until a writer shows up, and
+    // reading a device node can have side effects. (The caller filters these too.)
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
-    let file_size = file.metadata().ok()?.len();
-    let truncated = file_size > MAX_PREVIEW_BYTES;
-    let read_limit = file_size.min(MAX_PREVIEW_BYTES);
 
-    let mut buf = Vec::with_capacity(read_limit as usize);
-    file.take(read_limit).read_to_end(&mut buf).ok()?;
+    // Decide truncation by what was read, not by st_size: /proc and /sys files
+    // report size 0 but have content
+    let mut buf = Vec::new();
+    file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut buf).ok()?;
+    let truncated = buf.len() as u64 > MAX_PREVIEW_BYTES;
+    buf.truncate(MAX_PREVIEW_BYTES as usize);
 
     // Check if it looks like binary
     let sample = &buf[..buf.len().min(8192)];

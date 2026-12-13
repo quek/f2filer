@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=f2filer
+GenericName=File Manager
+Comment=Dual-pane file manager with vim-like key bindings
+Exec=f2filer
+Icon=f2filer
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=file;manager;filer;explorer;
+StartupWMClass=f2filer

@@ -1,6 +1,6 @@
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,8 @@ pub struct AudioPreview {
     sink: Option<rodio::Player>,
     _stream: Option<rodio::MixerDeviceSink>,
     playing: bool,
+    /// The file being opened to play again (the Play button).
+    opening: Option<mpsc::Receiver<PlaybackSource>>,
     play_start: Option<Instant>,
     pause_offset: f32,
 }
@@ -115,7 +117,7 @@ fn scan_wav_header_and_silence(path: &Path) -> Option<(f32, u32, u16, f32)> {
 }
 
 /// Generic scan using rodio::Decoder for OGG/AIFF etc.
-/// Only scans first 5 seconds for silence detection (avoids iterating entire file on UI thread).
+/// Only scans first 5 seconds for silence detection (playback waits for this scan).
 /// Duration is computed later from waveform data when background loading completes.
 fn scan_generic_header_and_silence(path: &Path) -> Option<(f32, u32, u16, f32)> {
     let file = std::fs::File::open(path).ok()?;
@@ -225,18 +227,65 @@ fn load_waveform_generic(path: &Path, waveform: &Arc<Mutex<Vec<f32>>>) {
     *waveform.lock() = mono;
 }
 
-pub fn load(path: &Path, ctx: &egui::Context) -> Option<AudioPreview> {
-    // Quick scan: header + silence detection (only reads beginning of file)
+/// Open the default audio output, or None if there is no usable device.
+pub(crate) fn open_audio_output() -> Option<rodio::MixerDeviceSink> {
+    // Tests preview audio and video files: never through the user's sound
+    // device (unless an experiment asks for one, see `tests`)
+    if cfg!(test) && std::env::var_os("F2FILER_TEST_AUDIO_OUTPUT").is_none() {
+        return None;
+    }
+    let mut sink = rodio::DeviceSinkBuilder::open_default_sink().ok()?;
+    // Otherwise every preview change prints "Dropping DeviceSink…" to stderr
+    sink.log_on_drop(false);
+    Some(sink)
+}
+
+/// A file opened for playback, its initial silence already skipped.
+type PlaybackSource = rodio::source::SkipDuration<rodio::Decoder<BufReader<std::fs::File>>>;
+
+/// What `probe` reads from an audio file, for `start`.
+pub struct AudioProbe {
+    silence_secs: f32,
+    sample_rate: u32,
+    duration_secs: f32,
+    /// The file opened for playback.
+    source: Option<PlaybackSource>,
+}
+
+/// Read the header and the initial silence of `path` (only the beginning of
+/// the file), and open it for playback. Blocking file I/O, through a symlink
+/// into whatever filesystem it points to: call it off the UI thread.
+pub fn probe(path: &Path) -> Option<AudioProbe> {
     let (silence_secs, sample_rate, _channels, duration_secs) =
         scan_header_and_silence(path)?;
+    let source = open_for_playback(path, silence_secs);
+    Some(AudioProbe { silence_secs, sample_rate, duration_secs, source })
+}
 
+/// Open `path` to play from the end of its initial silence. rodio decodes
+/// what it skips right away (`skip_duration` reads up to the 5 s scan limit
+/// before it returns), so this is blocking file I/O: call it off the UI thread.
+fn open_for_playback(path: &Path, silence_secs: f32) -> Option<PlaybackSource> {
+    let file = std::fs::File::open(path).ok()?;
+    let source = rodio::Decoder::new(BufReader::new(file)).ok()?;
+    let skip = if silence_secs > 0.01 {
+        Duration::from_secs_f32(silence_secs)
+    } else {
+        Duration::ZERO
+    };
+    Some(source.skip_duration(skip))
+}
+
+/// Preview `path` from what `probe` read: play it at once (skipping the
+/// initial silence) and load the waveform in the background.
+pub fn start(path: &Path, probe: AudioProbe, ctx: &egui::Context) -> AudioPreview {
     let title = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
     // Initialize audio output stream
-    let stream = rodio::DeviceSinkBuilder::open_default_sink().ok();
+    let stream = open_audio_output();
 
     // Start background waveform loading
     let waveform = Arc::new(Mutex::new(Vec::new()));
@@ -247,24 +296,27 @@ pub fn load(path: &Path, ctx: &egui::Context) -> Option<AudioPreview> {
         path: path.to_path_buf(),
         waveform,
         waveform_ready: false,
-        sample_rate,
-        duration_secs,
-        silence_skip_secs: silence_secs,
+        sample_rate: probe.sample_rate,
+        duration_secs: probe.duration_secs,
+        silence_skip_secs: probe.silence_secs,
         sink: None,
         _stream: stream,
         playing: false,
+        opening: None,
         play_start: None,
         pause_offset: 0.0,
     };
 
-    // Auto-play immediately (streams from file, skips silence)
-    preview.start_playback();
-
-    Some(preview)
+    if let Some(source) = probe.source {
+        preview.play(source);
+    }
+    preview
 }
 
 impl AudioPreview {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.poll_opening();
+
         // Check if waveform data arrived from background thread
         if !self.waveform_ready {
             let len = self.waveform.lock().len();
@@ -308,9 +360,9 @@ impl AudioPreview {
 
             // Controls
             ui.horizontal(|ui| {
-                let btn_text = if self.playing { "■ Stop" } else { "▶ Play" };
+                let btn_text = if self.playing || self.opening.is_some() { "■ Stop" } else { "▶ Play" };
                 if ui.button(btn_text).clicked() {
-                    self.toggle_play();
+                    self.toggle_play(ui.ctx());
                 }
 
                 let current = self.current_position();
@@ -435,8 +487,11 @@ impl AudioPreview {
         }
     }
 
-    fn toggle_play(&mut self) {
-        if self.playing {
+    fn toggle_play(&mut self, ctx: &egui::Context) {
+        if self.opening.take().is_some() {
+            // Stop pressed while the file is still being opened: it will not
+            // play once it is
+        } else if self.playing {
             if let Some(sink) = &self.sink {
                 sink.stop();
             }
@@ -445,23 +500,48 @@ impl AudioPreview {
             self.play_start = None;
             self.sink = None;
         } else {
-            self.start_playback();
+            self.start_playback(ctx);
         }
     }
 
-    fn start_playback(&mut self) {
-        let Some(stream) = &self._stream else { return };
-        let Ok(file) = std::fs::File::open(&self.path) else { return };
-        let Ok(source) = rodio::Decoder::new(BufReader::new(file)) else { return };
-        let sink = rodio::Player::connect_new(stream.mixer());
-
-        // Skip initial silence
-        if self.silence_skip_secs > 0.01 {
-            let skip = Duration::from_secs_f32(self.silence_skip_secs);
-            sink.append(source.skip_duration(skip));
-        } else {
-            sink.append(source);
+    /// Play again (the Play button). Opened in the background like the first
+    /// time (`probe`): the file's filesystem may have stopped answering since.
+    fn start_playback(&mut self, ctx: &egui::Context) {
+        if self._stream.is_none() {
+            return;
         }
+        let (tx, opening) = mpsc::channel();
+        let (path, silence_secs, ctx) = (self.path.clone(), self.silence_skip_secs, ctx.clone());
+        std::thread::spawn(move || {
+            // Fails if stopped meanwhile
+            if let Some(source) = open_for_playback(&path, silence_secs)
+                && tx.send(source).is_ok()
+            {
+                ctx.request_repaint();
+            }
+        });
+        self.opening = Some(opening);
+    }
+
+    /// Play the file `start_playback` opened, once it is open.
+    fn poll_opening(&mut self) {
+        let Some(opening) = &self.opening else { return };
+        match opening.try_recv() {
+            Ok(source) => {
+                self.opening = None;
+                self.play(source);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.opening = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Play what `open_for_playback` opened. No file I/O here: the output
+    /// thread decodes the rest as it plays.
+    fn play(&mut self, source: PlaybackSource) {
+        let Some(stream) = &self._stream else { return };
+        let sink = rodio::Player::connect_new(stream.mixer());
+        sink.append(source);
 
         self.sink = Some(sink);
         self.playing = true;
@@ -480,6 +560,7 @@ impl AudioPreview {
     }
 
     pub fn stop(&mut self) {
+        self.opening = None;
         if let Some(sink) = &self.sink {
             sink.stop();
         }
@@ -495,4 +576,105 @@ fn format_time(secs: f32) -> String {
     let m = total / 60;
     let s = total % 60;
     format!("{}:{:02}", m, s)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A mono 16-bit WAV: `silent` frames of silence, then `loud` frames at
+    /// about 0.3 of full scale.
+    pub(crate) fn write_wav(path: &Path, sample_rate: u32, silent: usize, loud: usize) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..silent {
+            writer.write_sample(0i16).unwrap();
+        }
+        for _ in 0..loud {
+            writer.write_sample(10_000i16).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn the_initial_silence_is_skipped_while_probing() {
+        // rodio's skip_duration decodes what it skips right away (up to the
+        // 5 s scan limit): that must happen in `probe`, off the UI thread,
+        // not when `start` plays the source on the UI thread
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        write_wav(&path, 8000, 4000, 4000);
+        let probe = probe(&path).unwrap();
+        assert!((probe.silence_secs - 0.5).abs() < 0.01, "silence {}", probe.silence_secs);
+        let first = probe.source.unwrap().next().unwrap();
+        assert!(first > SILENCE_THRESHOLD, "playback starts in the silence: {first}");
+    }
+
+    /// Experiment: once `probe` has run, neither `start` nor the Play button
+    /// (both on the UI thread) may wait for the file. Needs a FUSE mount whose
+    /// daemon can be stopped and an output device, so not run by default.
+    /// With a WAV that starts with a few seconds of silence in SRC:
+    ///   bindfs --no-allow-other SRC MNT
+    ///   printf 'pcm.!default { type null }\nctl.!default { type null }\n' > null.conf
+    ///   ALSA_CONFIG_PATH=null.conf F2FILER_TEST_AUDIO_OUTPUT=1 \
+    ///   F2FILER_AUDIO_ON_MOUNT=MNT/x.wav F2FILER_MOUNT_PID=<bindfs pid> \
+    ///     cargo test audio_start_on_a_hung_mount -- --ignored --nocapture
+    /// The daemon is stopped after `probe` and resumed before the end; unmount
+    /// with `fusermount3 -u MNT` afterwards.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn audio_start_on_a_hung_mount() {
+        let Some(path) = std::env::var_os("F2FILER_AUDIO_ON_MOUNT") else { return };
+        let pid = std::env::var("F2FILER_MOUNT_PID").unwrap();
+        let signal = |sig: &str| {
+            std::process::Command::new("kill").args([sig, &pid]).status().unwrap();
+        };
+        let path = PathBuf::from(path);
+        let probe = probe(&path).expect("probe");
+        assert!(probe.silence_secs > 1.0, "needs a file that starts with silence");
+        assert!(open_audio_output().is_some(), "needs an output device");
+        signal("-STOP");
+        let (tx, rx) = mpsc::channel();
+        let (resumed_tx, resumed_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let ctx = egui::Context::default();
+            let started = Instant::now();
+            let mut preview = start(&path, probe, &ctx);
+            let _ = tx.send(("start", started.elapsed(), preview.playing));
+            // Stop, then Play again: the file is opened anew
+            preview.toggle_play(&ctx);
+            let started = Instant::now();
+            preview.toggle_play(&ctx);
+            let _ = tx.send(("Play button", started.elapsed(), preview.opening.is_some()));
+            let _ = resumed_rx.recv();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !preview.playing && Instant::now() < deadline {
+                preview.poll_opening();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = tx.send(("playing again once the mount answers", started.elapsed(), preview.playing));
+            // Dropping it would wait for the output thread, which may be
+            // reading the mount
+            std::mem::forget(preview);
+        });
+        let started = rx.recv_timeout(Duration::from_secs(4));
+        let replay = rx.recv_timeout(Duration::from_secs(4));
+        signal("-CONT");
+        let _ = resumed_tx.send(());
+        let played = rx.recv_timeout(Duration::from_secs(15));
+        for result in [&started, &replay, &played] {
+            eprintln!("{result:?}");
+        }
+        let (_, _, playing) = started.expect("start (the UI thread) waited for the stopped mount");
+        assert!(playing);
+        let (_, _, opening) = replay.expect("the Play button (the UI thread) waited for the stopped mount");
+        assert!(opening);
+        assert!(played.expect("never played again").2);
+    }
 }

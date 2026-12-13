@@ -206,8 +206,10 @@ impl ImageCache {
 }
 
 fn decode_image(path: &Path) -> Option<DecodedImage> {
-    // Skip files larger than MAX_IMAGE_FILE_SIZE to avoid excessive memory usage
-    if std::fs::metadata(path).ok()?.len() > MAX_IMAGE_FILE_SIZE {
+    // Skip files larger than MAX_IMAGE_FILE_SIZE to avoid excessive memory usage,
+    // and anything that is not a regular file (a FIFO would block this thread)
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_SIZE {
         return None;
     }
     let data = std::fs::read(path).ok()?;

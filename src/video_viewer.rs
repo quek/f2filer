@@ -9,8 +9,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use eframe::egui;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use rodio::Source;
 use std::time::Duration;
 
@@ -27,7 +25,8 @@ pub fn is_video_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-struct VideoInfo {
+/// What `probe_video` reads from a video file, for `start`.
+pub struct VideoInfo {
     width: u32,
     height: u32,
     fps: f64,
@@ -64,19 +63,28 @@ pub struct VideoPreview {
     audio_child: Option<Child>,
 }
 
-fn probe_video(path: &Path) -> Option<VideoInfo> {
-    let path_str = path.to_string_lossy();
-    let output = Command::new("ffprobe")
-        .args([
-            "-v", "quiet",
-            "-print_format", "json",
-            "-show_streams",
-            "-show_format",
-            &path_str,
-        ])
+/// A ffmpeg/ffprobe command with no console window (Windows) and no access to
+/// f2filer's stdin: ffmpeg reads its terminal for interactive keys, which on
+/// Unix steals keystrokes from the shell f2filer was started from.
+fn media_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Ask ffprobe about `path`. Waits for ffprobe, which waits for the file:
+/// call it off the UI thread.
+pub fn probe_video(path: &Path) -> Option<VideoInfo> {
+    let output = media_command("ffprobe")
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"])
+        .arg(path)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW on Windows
         .output()
         .ok()?;
 
@@ -151,9 +159,9 @@ fn scaled_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
     (new_w, new_h)
 }
 
-pub fn load(path: &Path, ctx: &egui::Context) -> Option<VideoPreview> {
-    let info = probe_video(path)?;
-
+/// Preview `path` from what `probe_video` read: ffmpeg decodes the frames
+/// and the sound in the background.
+pub fn start(path: &Path, info: VideoInfo, ctx: &egui::Context) -> VideoPreview {
     let title = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -184,7 +192,7 @@ pub fn load(path: &Path, ctx: &egui::Context) -> Option<VideoPreview> {
     );
 
     // Start audio playback
-    let stream = rodio::DeviceSinkBuilder::open_default_sink().ok();
+    let stream = crate::audio_viewer::open_audio_output();
 
     let (sink, audio_child) = if let Some(ref stream) = stream {
         start_audio_playback(path, stream)
@@ -192,7 +200,7 @@ pub fn load(path: &Path, ctx: &egui::Context) -> Option<VideoPreview> {
         (None, None)
     };
 
-    Some(VideoPreview {
+    VideoPreview {
         title,
         width: scaled_w,
         height: scaled_h,
@@ -208,7 +216,7 @@ pub fn load(path: &Path, ctx: &egui::Context) -> Option<VideoPreview> {
         _decoder_handle: decoder_handle,
         stop_flag,
         audio_child,
-    })
+    }
 }
 
 fn start_frame_decoder(
@@ -220,12 +228,11 @@ fn start_frame_decoder(
     stop_flag: Arc<AtomicBool>,
     ctx: egui::Context,
 ) -> Option<JoinHandle<()>> {
-    let path_str = path.to_string_lossy().to_string();
-
     let handle = thread::spawn(move || {
-        let Ok(mut child) = Command::new("ffmpeg")
+        let Ok(mut child) = media_command("ffmpeg")
+            .args(["-nostdin", "-i"])
+            .arg(&path)
             .args([
-                "-i", &path_str,
                 "-f", "rawvideo",
                 "-pix_fmt", "rgba",
                 "-vf", &format!("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,scale={}:{}", width, height),
@@ -233,10 +240,12 @@ fn start_frame_decoder(
                 "pipe:1",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(0x08000000)
             .spawn()
-        else { return };
+        else {
+            // Without this the preview would show "Loading..." forever
+            buffer.lock().finished = true;
+            return;
+        };
 
         let Some(stdout) = child.stdout.take() else { return };
 
@@ -253,6 +262,8 @@ fn start_frame_decoder(
             loop {
                 if stop_flag.load(Ordering::Relaxed) {
                     let _ = child.kill();
+                    // Reap it: a killed but unwaited child stays a zombie on Unix
+                    let _ = child.wait();
                     return;
                 }
                 let len = buffer.lock().frames.len();
@@ -320,11 +331,10 @@ fn start_audio_playback(
     path: &Path,
     stream: &rodio::MixerDeviceSink,
 ) -> (Option<rodio::Player>, Option<Child>) {
-    let path_str = path.to_string_lossy().to_string();
-
-    let mut child = match Command::new("ffmpeg")
+    let mut child = match media_command("ffmpeg")
+        .args(["-nostdin", "-i"])
+        .arg(path)
         .args([
-            "-i", &path_str,
             "-f", "s16le",
             "-acodec", "pcm_s16le",
             "-ac", "2",
@@ -333,8 +343,6 @@ fn start_audio_playback(
             "pipe:1",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(0x08000000)
         .spawn()
     {
         Ok(c) => c,

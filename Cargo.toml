@@ -18,10 +18,34 @@ zip = "8"
 tar = "0.4"
 flate2 = "1"
 xz2 = "0.1"
-arboard = "3"
 parking_lot = "0.12"
 encoding_rs = "0.8"
 resvg = "0.47"
+# Validates fonts before egui gets them (epaint panics on a font it cannot
+# parse); already in the tree through epaint
+ab_glyph = "0.2"
+
+# File-list clipboard (text/uri-list), statvfs for the Linux shell integration,
+# access/getuid for the trash checks, and poll for the Wayland drag thread
+[target.'cfg(not(windows))'.dependencies]
+arboard = { version = "3", features = ["wayland-data-control"] }
+rustix = { version = "1", features = ["fs", "process", "event"] }
+
+# Same winit as eframe; needed for its X11 event-loop switch (F2FILER_X11=1)
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+# Dragging files out on Wayland: a second client of winit's own connection, so
+# these must stay the versions winit uses (one wayland-backend in the build)
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+raw-window-handle = "0.6"
+# Reading and publishing the clipboard's file lists as raw bytes over Wayland
+# data-control (arboard drops names that are not UTF-8 and cannot offer
+# f2filer's own list); the version arboard uses
+wl-clipboard-rs = { version = "0.9", default-features = false }
+# Who owns the X11 clipboard (X-Resource client PIDs), to tell f2filer's own
+# copy from another application's; the version arboard uses
+x11rb = { version = "0.13", features = ["res"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"

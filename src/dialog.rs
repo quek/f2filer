@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use eframe::egui;
@@ -17,6 +18,12 @@ pub struct DialogState {
     pub progress: Vec<ProgressDialog>,
     pub settings: Option<SettingsDialog>,
     pub history: Option<HistoryDialog>,
+    /// Messages from background tasks waiting for the open dialog to close
+    /// (see `queue_message`).
+    queued_messages: VecDeque<MessageDialog>,
+    /// Identity of the confirm dialog that was already on screen, to tell
+    /// when one is drawn for the first time (see `show_dialogs`).
+    confirm_on_screen: Option<u64>,
 }
 
 impl DialogState {
@@ -28,6 +35,21 @@ impl DialogState {
             || self.registered_dir.is_some()
             || self.settings.is_some()
             || self.history.is_some()
+    }
+
+    /// Show a message from a background task once no dialog is open
+    /// (`open_queued_message`). Two dialogs on screen read the same keys: the
+    /// message would take Enter or y meant for the other, and closing it
+    /// would close the other without acting on it.
+    pub fn queue_message(&mut self, message: MessageDialog) {
+        self.queued_messages.push_back(message);
+    }
+
+    /// Open the next queued message if no dialog is open.
+    pub fn open_queued_message(&mut self) {
+        if !self.is_open() {
+            self.message = self.queued_messages.pop_front();
+        }
     }
 }
 
@@ -58,6 +80,16 @@ pub struct ConfirmDialog {
     pub title: String,
     pub message: String,
     pub action: ConfirmAction,
+}
+
+impl ConfirmDialog {
+    /// What the user is asked, to tell one confirm dialog from the next.
+    fn identity(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (&self.title, &self.message, std::mem::discriminant(&self.action)).hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 #[derive(Clone)]
@@ -239,7 +271,14 @@ pub fn show_dialogs(ctx: &egui::Context, state: &mut DialogState) -> DialogResul
     let mut result = DialogResult::None;
 
     if let Some(dialog) = &state.confirm {
-        result = show_confirm_dialog(ctx, dialog);
+        // Keys pressed before a confirm was ever on screen were meant for
+        // something else: it may have been opened in this pass by a background
+        // result (a paste whose clipboard read just finished), by a key handler
+        // (a binding on y or Space), or in place of another confirm
+        let identity = dialog.identity();
+        let first_pass = state.confirm_on_screen != Some(identity);
+        state.confirm_on_screen = Some(identity);
+        result = show_confirm_dialog(ctx, dialog, first_pass);
     }
     if let Some(dialog) = &mut state.input {
         result = show_input_dialog(ctx, dialog);
@@ -261,11 +300,23 @@ pub fn show_dialogs(ctx: &egui::Context, state: &mut DialogState) -> DialogResul
     }
 
     cleanup_dialog_state(state, &result);
+    if state.confirm.is_none() {
+        state.confirm_on_screen = None;
+    }
 
     result
 }
 
-fn show_confirm_dialog(ctx: &egui::Context, dialog: &ConfirmDialog) -> DialogResult {
+/// `key` went down in this pass: not auto-repeat from a key held down.
+fn key_struck(input: &egui::InputState, key: egui::Key) -> bool {
+    input.events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)
+    })
+}
+
+/// `first_pass`: the dialog was not on screen before this pass, so this pass's
+/// keys cannot be an answer to it.
+fn show_confirm_dialog(ctx: &egui::Context, dialog: &ConfirmDialog, first_pass: bool) -> DialogResult {
     let mut result = DialogResult::None;
     let title = dialog.title.clone();
     let message = dialog.message.clone();
@@ -295,10 +346,14 @@ fn show_confirm_dialog(ctx: &egui::Context, dialog: &ConfirmDialog) -> DialogRes
             });
         });
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Y) || i.key_pressed(egui::Key::Space)) {
+    // A key answers only when struck while the dialog is on screen: neither a
+    // press from the pass it appeared in, nor the auto-repeat of a key (Space
+    // selecting files) held down since before it appeared
+    let struck = |key| !first_pass && ctx.input(|i| key_struck(i, key));
+    if struck(egui::Key::Y) || struck(egui::Key::Space) {
         result = DialogResult::ConfirmYes(action);
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::N) || i.key_pressed(egui::Key::Escape)) {
+    if struck(egui::Key::N) || struck(egui::Key::Escape) {
         result = DialogResult::Closed;
     }
     if !open {
@@ -401,7 +456,7 @@ fn show_drive_dialog(ctx: &egui::Context, dialog: &mut DriveDialog) -> DialogRes
     let drives = dialog.drives.lock().clone();
     let mut open = true;
 
-    egui::Window::new("Select Drive")
+    egui::Window::new(if cfg!(windows) { "Select Drive" } else { "Select Mount Point" })
         .collapsible(false)
         .resizable(true)
         .constrain(true)
@@ -1103,6 +1158,7 @@ fn pressed_letter_key(ctx: &egui::Context) -> Option<char> {
 pub fn enumerate_system_fonts() -> Vec<(String, String)> {
     let mut fonts = Vec::new();
 
+    #[cfg(windows)]
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
 
     #[cfg(windows)]
@@ -1122,17 +1178,17 @@ pub fn enumerate_system_fonts() -> Vec<(String, String)> {
         }
     }
 
-    #[cfg(not(windows))]
-    {
-        dirs.push(std::path::PathBuf::from("/usr/share/fonts"));
-        dirs.push(std::path::PathBuf::from("/usr/local/share/fonts"));
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(std::path::PathBuf::from(home).join(".local/share/fonts"));
-        }
-    }
-
+    #[cfg(windows)]
     for dir in &dirs {
         collect_font_files(dir, &mut fonts);
+    }
+
+    // fontconfig knows every font directory (on NixOS, only it does)
+    #[cfg(not(windows))]
+    for path in crate::shell::font_files() {
+        if let Some(stem) = path.file_stem() {
+            fonts.push((stem.to_string_lossy().to_string(), path.to_string_lossy().to_string()));
+        }
     }
 
     fonts.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
@@ -1140,6 +1196,7 @@ pub fn enumerate_system_fonts() -> Vec<(String, String)> {
     fonts
 }
 
+#[cfg(windows)]
 fn collect_font_files(dir: &std::path::Path, fonts: &mut Vec<(String, String)>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -1158,5 +1215,118 @@ fn collect_font_files(dir: &std::path::Path, fonts: &mut Vec<(String, String)>) 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false, // egui works this out from the keys it saw go down
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// A key pressed and released.
+    fn tap(key: egui::Key) -> Vec<egui::Event> {
+        vec![key_event(key, true), key_event(key, false)]
+    }
+
+    /// A key pressed (again, if it is already down: auto-repeat).
+    fn hold(key: egui::Key) -> Vec<egui::Event> {
+        vec![key_event(key, true)]
+    }
+
+    fn overwrite_confirm(name: &str) -> ConfirmDialog {
+        ConfirmDialog {
+            title: "Overwrite?".to_string(),
+            message: format!("\"{name}\" already exists"),
+            action: ConfirmAction::CopyOverwrite {
+                sources: vec![name.into()],
+                dest: "/dest".into(),
+            },
+        }
+    }
+
+    /// One pass of `F2App::update`'s dialog handling with `events` as input.
+    fn pass(ctx: &egui::Context, state: &mut DialogState, events: Vec<egui::Event>) -> DialogResult {
+        let mut result = DialogResult::None;
+        let input = egui::RawInput { events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| result = show_dialogs(ctx, state));
+        result
+    }
+
+    fn confirmed(result: &DialogResult, name: &str) -> bool {
+        matches!(result, DialogResult::ConfirmYes(ConfirmAction::CopyOverwrite { sources, .. })
+            if sources == &[std::path::PathBuf::from(name)])
+    }
+
+    #[test]
+    fn confirm_ignores_keys_of_the_pass_it_appears_in() {
+        let ctx = egui::Context::default();
+        // Opened mid-frame (a paste whose clipboard read just finished) while
+        // the user presses Space to select a file
+        let mut state = DialogState { confirm: Some(overwrite_confirm("a")), ..Default::default() };
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::Space)), DialogResult::None));
+        assert!(state.confirm.is_some());
+        // A press once it is on screen answers it
+        assert!(confirmed(&pass(&ctx, &mut state, tap(egui::Key::Space)), "a"));
+        assert!(state.confirm.is_none());
+
+        // The close keys wait too
+        state.confirm = Some(overwrite_confirm("a"));
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::Escape)), DialogResult::None));
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::N)), DialogResult::Closed));
+    }
+
+    #[test]
+    fn confirm_ignores_key_repeat() {
+        let ctx = egui::Context::default();
+        // Space held down when the dialog appears: its auto-repeat goes on
+        let mut state = DialogState { confirm: Some(overwrite_confirm("a")), ..Default::default() };
+        assert!(matches!(pass(&ctx, &mut state, hold(egui::Key::Space)), DialogResult::None));
+        assert!(matches!(pass(&ctx, &mut state, hold(egui::Key::Space)), DialogResult::None));
+        assert!(matches!(pass(&ctx, &mut state, hold(egui::Key::Space)), DialogResult::None));
+        assert!(state.confirm.is_some());
+        // Released and pressed again: a deliberate answer
+        pass(&ctx, &mut state, vec![key_event(egui::Key::Space, false)]);
+        assert!(confirmed(&pass(&ctx, &mut state, tap(egui::Key::Space)), "a"));
+    }
+
+    #[test]
+    fn replaced_confirm_counts_as_new() {
+        let ctx = egui::Context::default();
+        let mut state = DialogState { confirm: Some(overwrite_confirm("a")), ..Default::default() };
+        pass(&ctx, &mut state, vec![]);
+        // Another confirm takes its place while it is open (an operation
+        // finishing with an offer to retry as administrator)
+        state.confirm = Some(overwrite_confirm("b"));
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::Y)), DialogResult::None));
+        assert!(confirmed(&pass(&ctx, &mut state, tap(egui::Key::Y)), "b"));
+
+        // So does an identical one opened right after the previous one was answered
+        state.confirm = Some(overwrite_confirm("b"));
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::Y)), DialogResult::None));
+    }
+
+    #[test]
+    fn message_waits_until_other_dialogs_close() {
+        let ctx = egui::Context::default();
+        let mut state = DialogState { confirm: Some(overwrite_confirm("a")), ..Default::default() };
+        pass(&ctx, &mut state, vec![]);
+        // A background task's result arrives while the confirm is open
+        state.queue_message(MessageDialog { title: "Properties".to_string(), message: "m".to_string() });
+        state.open_queued_message();
+        assert!(state.message.is_none());
+        // The confirm keeps its own keys
+        assert!(confirmed(&pass(&ctx, &mut state, tap(egui::Key::Y)), "a"));
+        // The message is shown once nothing else is open
+        state.open_queued_message();
+        assert_eq!(state.message.as_ref().map(|m| m.title.as_str()), Some("Properties"));
     }
 }

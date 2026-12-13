@@ -161,7 +161,15 @@ pub(crate) fn handle_dialog_result(app: &mut F2App, ctx: &egui::Context, result:
                 }
                 InputAction::RegisterDirectoryKey { path, name } => {
                     let key = crate::app::first_char_upper(&value, '?');
-                    let path_str = path.to_string_lossy().to_string();
+                    // config.json stores text: a non-UTF-8 path (possible on
+                    // Linux) would be saved altered and never be found again
+                    let Some(path_str) = path.to_str().map(str::to_owned) else {
+                        app.set_status_error(format!(
+                            "Cannot register a path that is not valid UTF-8: {}",
+                            path.to_string_lossy()
+                        ));
+                        return;
+                    };
                     app.set_status(format!("Registered: [{}] {}", key, name));
                     app.config.registered_dirs.push(crate::config::RegisteredDir {
                         key,
@@ -217,11 +225,14 @@ pub(crate) fn handle_dialog_result(app: &mut F2App, ctx: &egui::Context, result:
             let saved_dir = app.config.drive_dirs.get(&drive).cloned();
             let drive_clone = drive.clone();
             // Show placeholder path immediately while resolving in background
+            #[cfg(windows)]
             let placeholder = if drive.starts_with("WSL:") || drive.starts_with(r"\\") {
                 PathBuf::from(&drive)
             } else {
                 PathBuf::from(format!("{}\\", drive))
             };
+            #[cfg(not(windows))]
+            let placeholder = crate::file_ops::drive_root(&drive);
             app.active_panel_mut().navigate_to_with_resolver(
                 placeholder,
                 move || crate::app::resolve_drive_path_bg(saved_dir, &drive_clone),
@@ -380,13 +391,33 @@ pub(crate) fn handle_progress_finished(
                 app.undo_history.push(FileOperation::Move { moves });
             }
             OpKind::Delete { .. } => {
-                // Network deletes bypass the recycle bin (see `file_ops::delete_to_trash`),
-                // so there is nothing to restore for those paths. Recording them would make
-                // Undo fail with "Items not found in trash", and `UndoHistory::undo` pushes a
-                // failed operation back onto the stack — wedging every older undo behind it.
+                // Network deletes bypass the recycle bin, and items copied into a trash
+                // on another filesystem cannot be renamed back (see
+                // `file_ops::Trashed::Unrestorable`). Recording them would make Undo
+                // fail, and `UndoHistory::undo` pushes a failed operation back onto the
+                // stack — wedging every older undo behind it.
+                let unrestorable: std::collections::HashSet<PathBuf> =
+                    std::mem::take(&mut progress_dialog.handle.state.lock().unrestorable_paths)
+                        .into_iter()
+                        .collect();
+                // Say so, or the next Undo quietly acts on an older operation.
+                // (On Windows the confirmation already said the delete is permanent.)
+                #[cfg(target_os = "linux")]
+                if !unrestorable.is_empty() {
+                    let status = format!(
+                        "{result_message}; {} item(s) went to the trash on another filesystem, \
+                         where Undo cannot bring them back (restore them from the trash)",
+                        unrestorable.len()
+                    );
+                    if has_error {
+                        app.set_status_error(status);
+                    } else if elevation_sources.is_empty() {
+                        app.set_status(status);
+                    }
+                }
                 let recoverable: Vec<PathBuf> = succeeded_paths
                     .into_iter()
-                    .filter(|p| !file_ops::is_network_path(p))
+                    .filter(|p| !unrestorable.contains(p))
                     .collect();
                 if !recoverable.is_empty() {
                     app.undo_history.push(FileOperation::Delete { paths: recoverable });
@@ -494,12 +525,23 @@ pub(crate) fn handle_progress_finished(
             }
             _ => return,
         };
-        app.dialog.confirm = Some(ConfirmDialog {
-            title: "管理者権限が必要です".to_string(),
-            message: format!(
+        let message = if matches!(action, ConfirmAction::ElevatedDelete { .. }) {
+            // The administrator delete never uses the trash (the elevated shell
+            // operation on Windows, `rm` as root on Linux), even when the user
+            // asked to move the files to the trash
+            format!(
+                "以下のファイルの{}にはアクセス権限が必要です:\n{}\n\n管理者として完全に削除しますか？\n（ゴミ箱は使われず、元に戻せません）",
+                verb, list
+            )
+        } else {
+            format!(
                 "以下のファイルの{}にはアクセス権限が必要です:\n{}\n\n管理者として再試行しますか？",
                 verb, list
-            ),
+            )
+        };
+        app.dialog.confirm = Some(ConfirmDialog {
+            title: "管理者権限が必要です".to_string(),
+            message,
             action,
         });
     }
