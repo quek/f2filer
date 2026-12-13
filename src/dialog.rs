@@ -24,6 +24,29 @@ pub struct DialogState {
     /// Identity of the confirm dialog that was already on screen, to tell
     /// when one is drawn for the first time (see `show_dialogs`).
     confirm_on_screen: Option<u64>,
+    /// The other dialogs that read keys and were on screen after the last
+    /// pass, to tell when one is drawn for the first time.
+    on_screen: OnScreen,
+}
+
+/// See `DialogState::on_screen`.
+#[derive(Default, Clone, Copy)]
+struct OnScreen {
+    message: bool,
+    drive: bool,
+    registered_dir: bool,
+    history: bool,
+}
+
+impl OnScreen {
+    fn of(state: &DialogState) -> Self {
+        Self {
+            message: state.message.is_some(),
+            drive: state.drive.is_some(),
+            registered_dir: state.registered_dir.is_some(),
+            history: state.history.is_some(),
+        }
+    }
 }
 
 impl DialogState {
@@ -283,17 +306,23 @@ pub fn show_dialogs(ctx: &egui::Context, state: &mut DialogState) -> DialogResul
     if let Some(dialog) = &mut state.input {
         result = show_input_dialog(ctx, dialog);
     }
+    // Nor do the dialogs that act on single keys take the keys of the pass
+    // they appear in: those opened them (`g` opens Registered Directories and
+    // is also the key of a directory registered on G; `p` and drive P:) or
+    // were meant for something else (Enter in the file list as a background
+    // task's message opens)
+    let shown_before = state.on_screen;
     if let Some(dialog) = &state.message {
-        result = show_message_dialog(ctx, dialog);
+        result = show_message_dialog(ctx, dialog, !shown_before.message);
     }
     if let Some(dialog) = &mut state.drive {
-        result = show_drive_dialog(ctx, dialog);
+        result = show_drive_dialog(ctx, dialog, !shown_before.drive);
     }
     if let Some(dialog) = &mut state.registered_dir {
-        result = show_registered_dir_dialog(ctx, dialog);
+        result = show_registered_dir_dialog(ctx, dialog, !shown_before.registered_dir);
     }
     if let Some(dialog) = &mut state.history {
-        result = show_history_dialog(ctx, dialog);
+        result = show_history_dialog(ctx, dialog, !shown_before.history);
     }
     if let Some(dialog) = &mut state.settings {
         result = show_settings_main(ctx, dialog);
@@ -303,6 +332,8 @@ pub fn show_dialogs(ctx: &egui::Context, state: &mut DialogState) -> DialogResul
     if state.confirm.is_none() {
         state.confirm_on_screen = None;
     }
+    // Nothing opens a dialog during this function: those still open were drawn
+    state.on_screen = OnScreen::of(state);
 
     result
 }
@@ -312,6 +343,32 @@ fn key_struck(input: &egui::InputState, key: egui::Key) -> bool {
     input.events.iter().any(|e| {
         matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)
     })
+}
+
+/// The keys a dialog reads in this pass: none in the pass it is first drawn
+/// in (`first_pass`, see `show_dialogs`).
+struct DialogKeys<'a> {
+    ctx: &'a egui::Context,
+    first_pass: bool,
+}
+
+impl DialogKeys<'_> {
+    /// `key` struck while the dialog is on screen, for keys that act (select,
+    /// close): the auto-repeat of a key held down since before it appeared
+    /// (the one that opened it) does not count.
+    fn struck(&self, key: egui::Key) -> bool {
+        !self.first_pass && self.ctx.input(|i| key_struck(i, key))
+    }
+
+    /// `key` pressed or repeating, for keys that move the cursor.
+    fn pressed(&self, key: egui::Key) -> bool {
+        !self.first_pass && self.ctx.input(|i| i.key_pressed(key))
+    }
+
+    /// The letter A–Z struck, if any.
+    fn struck_letter(&self) -> Option<char> {
+        LETTER_KEYS.iter().find(|(key, _)| self.struck(*key)).map(|&(_, letter)| letter)
+    }
 }
 
 /// `first_pass`: the dialog was not on screen before this pass, so this pass's
@@ -349,11 +406,11 @@ fn show_confirm_dialog(ctx: &egui::Context, dialog: &ConfirmDialog, first_pass: 
     // A key answers only when struck while the dialog is on screen: neither a
     // press from the pass it appeared in, nor the auto-repeat of a key (Space
     // selecting files) held down since before it appeared
-    let struck = |key| !first_pass && ctx.input(|i| key_struck(i, key));
-    if struck(egui::Key::Y) || struck(egui::Key::Space) {
+    let keys = DialogKeys { ctx, first_pass };
+    if keys.struck(egui::Key::Y) || keys.struck(egui::Key::Space) {
         result = DialogResult::ConfirmYes(action);
     }
-    if struck(egui::Key::N) || struck(egui::Key::Escape) {
+    if keys.struck(egui::Key::N) || keys.struck(egui::Key::Escape) {
         result = DialogResult::Closed;
     }
     if !open {
@@ -417,7 +474,8 @@ fn show_input_dialog(ctx: &egui::Context, dialog: &mut InputDialog) -> DialogRes
     result
 }
 
-fn show_message_dialog(ctx: &egui::Context, dialog: &MessageDialog) -> DialogResult {
+fn show_message_dialog(ctx: &egui::Context, dialog: &MessageDialog, first_pass: bool) -> DialogResult {
+    let keys = DialogKeys { ctx, first_pass };
     let mut result = DialogResult::None;
     let title = dialog.title.clone();
     let message = dialog.message.clone();
@@ -442,7 +500,7 @@ fn show_message_dialog(ctx: &egui::Context, dialog: &MessageDialog) -> DialogRes
             }
         });
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)) {
+    if keys.struck(egui::Key::Enter) || keys.struck(egui::Key::Escape) {
         result = DialogResult::Closed;
     }
     if !open {
@@ -451,7 +509,8 @@ fn show_message_dialog(ctx: &egui::Context, dialog: &MessageDialog) -> DialogRes
     result
 }
 
-fn show_drive_dialog(ctx: &egui::Context, dialog: &mut DriveDialog) -> DialogResult {
+fn show_drive_dialog(ctx: &egui::Context, dialog: &mut DriveDialog, first_pass: bool) -> DialogResult {
+    let keys = DialogKeys { ctx, first_pass };
     let mut result = DialogResult::None;
     let drives = dialog.drives.lock().clone();
     let mut open = true;
@@ -497,20 +556,20 @@ fn show_drive_dialog(ctx: &egui::Context, dialog: &mut DriveDialog) -> DialogRes
         });
 
     if !drives.is_empty() {
-        if ctx.input(|i| i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown)) {
+        if keys.pressed(egui::Key::J) || keys.pressed(egui::Key::ArrowDown) {
             dialog.cursor = (dialog.cursor + 1) % drives.len();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::ArrowUp)) {
+        if keys.pressed(egui::Key::K) || keys.pressed(egui::Key::ArrowUp) {
             dialog.cursor = (dialog.cursor + drives.len() - 1) % drives.len();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)) {
+        if keys.struck(egui::Key::Space) || keys.struck(egui::Key::Enter) {
             if let Some((name, _)) = drives.get(dialog.cursor) {
                 result = DialogResult::DriveSelected(name.clone());
             }
         }
     }
 
-    if let Some(letter) = pressed_letter_key(ctx) {
+    if let Some(letter) = keys.struck_letter() {
         if letter != 'J' && letter != 'K' {
             let drive_name = format!("{}:", letter);
             if drives.iter().any(|(n, _)| n == &drive_name) {
@@ -525,7 +584,7 @@ fn show_drive_dialog(ctx: &egui::Context, dialog: &mut DriveDialog) -> DialogRes
         egui::Key::Num7, egui::Key::Num8, egui::Key::Num9,
     ];
     for (key_idx, key) in number_keys.iter().enumerate() {
-        if ctx.input(|i| i.key_pressed(*key)) {
+        if keys.struck(*key) {
             let mut count = 0u32;
             for (name, _) in &drives {
                 let is_drive_letter = name.len() == 2 && name.ends_with(':');
@@ -540,7 +599,7 @@ fn show_drive_dialog(ctx: &egui::Context, dialog: &mut DriveDialog) -> DialogRes
         }
     }
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if keys.struck(egui::Key::Escape) {
         result = DialogResult::Closed;
     }
     if !open {
@@ -549,7 +608,12 @@ fn show_drive_dialog(ctx: &egui::Context, dialog: &mut DriveDialog) -> DialogRes
     result
 }
 
-fn show_registered_dir_dialog(ctx: &egui::Context, dialog: &mut RegisteredDirDialog) -> DialogResult {
+fn show_registered_dir_dialog(
+    ctx: &egui::Context,
+    dialog: &mut RegisteredDirDialog,
+    first_pass: bool,
+) -> DialogResult {
+    let keys = DialogKeys { ctx, first_pass };
     let mut result = DialogResult::None;
     let mut open = true;
 
@@ -589,15 +653,15 @@ fn show_registered_dir_dialog(ctx: &egui::Context, dialog: &mut RegisteredDirDia
             }
         });
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if keys.struck(egui::Key::Escape) {
         result = DialogResult::Closed;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+    if keys.struck(egui::Key::Enter) {
         if let Some(dir) = dialog.dirs.get(dialog.cursor) {
             result = DialogResult::RegisteredDirSelected(dir.path.clone());
         }
     }
-    if let Some(letter) = pressed_letter_key(ctx) {
+    if let Some(letter) = keys.struck_letter() {
         let letter_str = letter.to_string();
         if let Some(dir) = dialog.dirs.iter().find(|d| d.key == letter_str) {
             result = DialogResult::RegisteredDirSelected(dir.path.clone());
@@ -609,7 +673,8 @@ fn show_registered_dir_dialog(ctx: &egui::Context, dialog: &mut RegisteredDirDia
     result
 }
 
-fn show_history_dialog(ctx: &egui::Context, dialog: &mut HistoryDialog) -> DialogResult {
+fn show_history_dialog(ctx: &egui::Context, dialog: &mut HistoryDialog, first_pass: bool) -> DialogResult {
+    let keys = DialogKeys { ctx, first_pass };
     let mut result = DialogResult::None;
     let mut open = true;
 
@@ -650,20 +715,20 @@ fn show_history_dialog(ctx: &egui::Context, dialog: &mut HistoryDialog) -> Dialo
             }
         });
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if keys.struck(egui::Key::Escape) {
         result = DialogResult::Closed;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown)) {
+    if keys.pressed(egui::Key::J) || keys.pressed(egui::Key::ArrowDown) {
         if !dialog.entries.is_empty() {
             dialog.cursor = (dialog.cursor + 1) % dialog.entries.len();
         }
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::ArrowUp)) {
+    if keys.pressed(egui::Key::K) || keys.pressed(egui::Key::ArrowUp) {
         if !dialog.entries.is_empty() {
             dialog.cursor = (dialog.cursor + dialog.entries.len() - 1) % dialog.entries.len();
         }
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::L)) {
+    if keys.struck(egui::Key::Enter) || keys.struck(egui::Key::L) {
         if let Some((_, exists)) = dialog.entries.get(dialog.cursor) {
             if *exists {
                 result = DialogResult::HistorySelected(dialog.cursor);
@@ -1134,25 +1199,17 @@ fn kb_filtered_indices(
         .collect()
 }
 
-fn pressed_letter_key(ctx: &egui::Context) -> Option<char> {
-    let keys = [
-        (egui::Key::A, 'A'), (egui::Key::B, 'B'), (egui::Key::C, 'C'),
-        (egui::Key::D, 'D'), (egui::Key::E, 'E'), (egui::Key::F, 'F'),
-        (egui::Key::G, 'G'), (egui::Key::H, 'H'), (egui::Key::I, 'I'),
-        (egui::Key::J, 'J'), (egui::Key::K, 'K'), (egui::Key::L, 'L'),
-        (egui::Key::M, 'M'), (egui::Key::N, 'N'), (egui::Key::O, 'O'),
-        (egui::Key::P, 'P'), (egui::Key::Q, 'Q'), (egui::Key::R, 'R'),
-        (egui::Key::S, 'S'), (egui::Key::T, 'T'), (egui::Key::U, 'U'),
-        (egui::Key::V, 'V'), (egui::Key::W, 'W'), (egui::Key::X, 'X'),
-        (egui::Key::Y, 'Y'), (egui::Key::Z, 'Z'),
-    ];
-    for (key, letter) in &keys {
-        if ctx.input(|inp| inp.key_pressed(*key)) {
-            return Some(*letter);
-        }
-    }
-    None
-}
+const LETTER_KEYS: [(egui::Key, char); 26] = [
+    (egui::Key::A, 'A'), (egui::Key::B, 'B'), (egui::Key::C, 'C'),
+    (egui::Key::D, 'D'), (egui::Key::E, 'E'), (egui::Key::F, 'F'),
+    (egui::Key::G, 'G'), (egui::Key::H, 'H'), (egui::Key::I, 'I'),
+    (egui::Key::J, 'J'), (egui::Key::K, 'K'), (egui::Key::L, 'L'),
+    (egui::Key::M, 'M'), (egui::Key::N, 'N'), (egui::Key::O, 'O'),
+    (egui::Key::P, 'P'), (egui::Key::Q, 'Q'), (egui::Key::R, 'R'),
+    (egui::Key::S, 'S'), (egui::Key::T, 'T'), (egui::Key::U, 'U'),
+    (egui::Key::V, 'V'), (egui::Key::W, 'W'), (egui::Key::X, 'X'),
+    (egui::Key::Y, 'Y'), (egui::Key::Z, 'Z'),
+];
 
 /// Enumerate system font files (.ttf, .otf, .ttc) and return (display_name, full_path) sorted by name.
 pub fn enumerate_system_fonts() -> Vec<(String, String)> {
@@ -1328,5 +1385,79 @@ mod tests {
         // The message is shown once nothing else is open
         state.open_queued_message();
         assert_eq!(state.message.as_ref().map(|m| m.title.as_str()), Some("Properties"));
+    }
+
+    fn registered_dirs() -> RegisteredDirDialog {
+        let dir = |key: &str, path: &str| RegisteredDir {
+            key: key.to_string(),
+            name: path.to_string(),
+            path: path.to_string(),
+        };
+        RegisteredDirDialog { dirs: vec![dir("G", "/home/u"), dir("D", "/home/u/Downloads")], cursor: 0 }
+    }
+
+    fn selected(result: &DialogResult) -> Option<&str> {
+        match result {
+            DialogResult::RegisteredDirSelected(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn registered_dirs_ignore_the_key_that_opened_them() {
+        let ctx = egui::Context::default();
+        // `g` opens the dialog in the pass the dialog first draws in; a
+        // directory is registered on G
+        let mut state = DialogState { registered_dir: Some(registered_dirs()), ..Default::default() };
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::G)), DialogResult::None));
+        assert!(state.registered_dir.is_some());
+        // The other entries can be chosen
+        assert_eq!(selected(&pass(&ctx, &mut state, tap(egui::Key::D))), Some("/home/u/Downloads"));
+        assert!(state.registered_dir.is_none());
+
+        // Opened again after closing: a first pass again
+        state.registered_dir = Some(registered_dirs());
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::G)), DialogResult::None));
+        // G struck while it is on screen chooses its entry
+        assert_eq!(selected(&pass(&ctx, &mut state, tap(egui::Key::G))), Some("/home/u"));
+    }
+
+    #[test]
+    fn registered_dirs_ignore_key_repeat() {
+        let ctx = egui::Context::default();
+        // `g` held down past the auto-repeat delay
+        let mut state = DialogState { registered_dir: Some(registered_dirs()), ..Default::default() };
+        for _ in 0..3 {
+            assert!(matches!(pass(&ctx, &mut state, hold(egui::Key::G)), DialogResult::None));
+        }
+        pass(&ctx, &mut state, vec![key_event(egui::Key::G, false)]);
+        assert_eq!(selected(&pass(&ctx, &mut state, tap(egui::Key::G))), Some("/home/u"));
+    }
+
+    #[test]
+    fn drive_dialog_ignores_the_key_that_opened_it() {
+        let ctx = egui::Context::default();
+        // `p` opens it and P: is a drive
+        let drives = vec![("C:".to_string(), String::new()), ("P:".to_string(), String::new())];
+        let dialog = DriveDialog { drives: Arc::new(Mutex::new(drives)), cursor: 0 };
+        let mut state = DialogState { drive: Some(dialog), ..Default::default() };
+        let opening_pass = [tap(egui::Key::P), tap(egui::Key::J)].concat();
+        assert!(matches!(pass(&ctx, &mut state, opening_pass), DialogResult::None));
+        // Cursor keys wait too
+        assert_eq!(state.drive.as_ref().map(|d| d.cursor), Some(0));
+        pass(&ctx, &mut state, tap(egui::Key::J));
+        assert_eq!(state.drive.as_ref().map(|d| d.cursor), Some(1));
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::C)), DialogResult::DriveSelected(d) if d == "C:"));
+    }
+
+    #[test]
+    fn message_ignores_keys_of_the_pass_it_appears_in() {
+        let ctx = egui::Context::default();
+        // A background task's message opens as Enter opens a file
+        let message = MessageDialog { title: "Properties".to_string(), message: "m".to_string() };
+        let mut state = DialogState { message: Some(message), ..Default::default() };
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::Enter)), DialogResult::None));
+        assert!(state.message.is_some());
+        assert!(matches!(pass(&ctx, &mut state, tap(egui::Key::Enter)), DialogResult::Closed));
     }
 }
