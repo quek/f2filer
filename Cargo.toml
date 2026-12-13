@@ -38,6 +38,8 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 # these must stay the versions winit uses (one wayland-backend in the build)
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
+# cursor-shape-v1, for the drag's cursor; the version winit uses
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 raw-window-handle = "0.6"
 # Reading and publishing the clipboard's file lists as raw bytes over Wayland
 # data-control (arboard drops names that are not UTF-8 and cannot offer

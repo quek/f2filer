@@ -29,6 +29,8 @@ mod viewer;
 #[cfg(not(windows))]
 mod xdg;
 #[cfg(target_os = "linux")]
+mod drag_icon;
+#[cfg(target_os = "linux")]
 mod wayland_drag;
 
 use app::F2App;

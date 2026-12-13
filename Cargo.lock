@@ -1297,6 +1297,7 @@ dependencies = [
  "trash",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "winit",

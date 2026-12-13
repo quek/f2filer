@@ -42,10 +42,8 @@ fn str_display_width(s: &str) -> usize {
     s.chars().map(char_display_width).sum()
 }
 
-/// Truncate a string in the middle with "…" using actual pixel widths from font metrics.
-/// `glyph_w` measures the pixel width of a single character in the target font.
 /// How far below a row's centre line text is placed by its baseline, in em.
-const BASELINE_BELOW_CENTER_EM: f32 = 0.35;
+pub(crate) const BASELINE_BELOW_CENTER_EM: f32 = 0.35;
 
 /// Paint one line of list text vertically centred on `y_center`, with `x` its
 /// left edge (`Align::LEFT`) or right edge (`Align::RIGHT`).
@@ -83,7 +81,9 @@ fn paint_row_text(
     painter.galley(pos, galley, color);
 }
 
-fn truncate_middle_px(s: &str, max_px: f32, glyph_w: impl Fn(char) -> f32) -> String {
+/// Truncate a string in the middle with "…" using actual pixel widths from font metrics.
+/// `glyph_w` measures the pixel width of a single character in the target font.
+pub(crate) fn truncate_middle_px(s: &str, max_px: f32, glyph_w: impl Fn(char) -> f32) -> String {
     let total: f32 = s.chars().map(|c| glyph_w(c)).sum();
     if total <= max_px {
         return s.to_string();

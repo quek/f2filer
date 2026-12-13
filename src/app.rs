@@ -422,12 +422,13 @@ impl F2App {
 
     /// Start dragging `paths` out of the window (Linux).
     #[cfg(not(windows))]
-    fn start_outbound_drag(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+    fn start_outbound_drag(&mut self, ctx: &egui::Context, paths: &[PathBuf]) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if let Some(drag) = self.wayland_drag.as_ref() {
-            return drag.start(paths).map_err(|e| format!("Could not start the drag: {e}"));
+            let icon = crate::drag_icon::for_paths(ctx, paths);
+            return drag.start(paths, icon.as_ref()).map_err(|e| format!("Could not start the drag: {e}"));
         }
-        let _ = paths;
+        let _ = (ctx, paths);
         Err("Dragging files out needs a Wayland session: copy with Ctrl+C and paste instead".to_string())
     }
 
@@ -1474,7 +1475,7 @@ impl eframe::App for F2App {
         });
         #[cfg(not(windows))]
         if let Some(paths) = outbound_drag {
-            drag_error = self.start_outbound_drag(&paths).err();
+            drag_error = self.start_outbound_drag(ctx, &paths).err();
         }
         if let Some(e) = drag_error {
             self.set_status_error(e);

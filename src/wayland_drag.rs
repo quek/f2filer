@@ -17,9 +17,17 @@
 //!
 //! Only copying is offered: the receiving application copies the files itself,
 //! and f2filer never deletes anything after a drop.
+//!
+//! A Wayland drag shows nothing by itself, so the drag carries an icon (a
+//! label with the file's name, from `drag_icon`) that the compositor moves
+//! with the cursor, and sets the cursor to copy while the window under it
+//! takes the files, as the protocol asks of a source on
+//! `wl_data_source.action`. Only compositors that let the source set the
+//! cursor during its drag show that (smithay's: niri); others ignore the
+//! request and draw their own.
 
 use std::io::Write;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -30,6 +38,8 @@ use parking_lot::Mutex;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rustix::event::{PollFd, PollFlags};
 use wayland_client::backend::{Backend, ObjectId, WaylandError};
+use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
@@ -37,12 +47,24 @@ use wayland_client::protocol::wl_data_source::{self, WlDataSource};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    Shape, WpCursorShapeDeviceV1,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+
+use crate::drag_icon::IconImage;
 
 const URI_LIST: &str = "text/uri-list";
 /// `BTN_LEFT` from linux/input-event-codes.h
 const BTN_LEFT: u32 = 0x110;
+/// Where the icon's top-left corner sits from the cursor's hotspot, in
+/// logical pixels: below and right of the arrow, clear of the copy badge a
+/// 24 px cursor draws there.
+const ICON_OFFSET: (i32, i32) = (20, 20);
 
 /// What the app must do about the drag, from [`DragSource::take_events`].
 #[derive(Debug, PartialEq)]
@@ -74,6 +96,15 @@ struct State {
     pointer: Option<WlPointer>,
     manager: Option<WlDataDeviceManager>,
     device: Option<WlDataDevice>,
+    /// For the drag icon's surface and buffer.
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    /// For the drag's cursor; absent if the compositor lacks cursor-shape-v1.
+    cursor_shape: Option<WpCursorShapeManagerV1>,
+    cursor_device: Option<WpCursorShapeDeviceV1>,
+    /// Serial of the latest pointer enter, which setting the cursor names
+    /// (None until the pointer first enters after this client bound it).
+    enter_serial: Option<u32>,
     /// Serial of the latest left-button press over the window.
     press_serial: Option<u32>,
     /// The left button is down, as far as the window has been told.
@@ -86,8 +117,28 @@ struct State {
 
 struct ActiveDrag {
     source: WlDataSource,
+    icon: Option<DragIcon>,
     /// The compositor has taken the pointer for this drag.
     grabbed: bool,
+    /// The window under the pointer takes the files (the compositor chose
+    /// the copy action).
+    accepted: bool,
+}
+
+impl ActiveDrag {
+    fn destroy(self) {
+        self.source.destroy();
+        if let Some(icon) = self.icon {
+            icon.surface.destroy();
+            icon.buffer.destroy();
+        }
+    }
+}
+
+/// The surface the compositor moves with the cursor, and its one buffer.
+struct DragIcon {
+    surface: WlSurface,
+    buffer: WlBuffer,
 }
 
 impl State {
@@ -98,13 +149,88 @@ impl State {
             return;
         }
         let Some(drag) = self.drag.take() else { return };
-        drag.source.destroy();
+        let grabbed = drag.grabbed;
+        drag.destroy();
         if rejected {
             self.events.push(DragEvent::Rejected);
-        } else if !drag.grabbed {
+        } else if !grabbed {
             self.events.push(DragEvent::ReleasePointer);
         }
     }
+
+    /// Set the cursor for the window under the drag: copy if it takes the
+    /// files, the plain arrow if not. Not no-drop: the last cursor the drag
+    /// set stays after it ends over no window (a gap between windows), since
+    /// nothing enters to replace it and the source may no longer set it, so
+    /// a cancelled drag would leave a no-drop cursor behind. Only once the
+    /// compositor has the pointer (it resets the cursor as it takes it).
+    fn show_drag_cursor(&self) {
+        // The pointer sees no enter that came before it existed (the window
+        // had the pointer when it was created): the press serial then, which
+        // smithay does not check for the drag's own client
+        let serial = self.enter_serial.or(self.press_serial);
+        let (Some(device), Some(serial), Some(drag)) = (&self.cursor_device, serial, &self.drag) else {
+            return;
+        };
+        if drag.grabbed {
+            device.set_shape(serial, if drag.accepted { Shape::Copy } else { Shape::Default });
+        }
+    }
+
+    /// Get the cursor-shape device for the pointer, once both exist.
+    fn attach_cursor_device(&mut self, qh: &QueueHandle<Self>) {
+        if let (Some(manager), Some(pointer), None) = (&self.cursor_shape, &self.pointer, &self.cursor_device) {
+            self.cursor_device = Some(manager.get_pointer(pointer, qh, ()));
+        }
+    }
+
+    /// The icon for `image`, ready to name in `start_drag`; None if the
+    /// compositor cannot show it.
+    fn create_icon(&self, qh: &QueueHandle<Self>, image: &IconImage) -> Option<DragIcon> {
+        let (Some(compositor), Some(shm)) = (&self.compositor, &self.shm) else {
+            return None;
+        };
+        // set_buffer_scale arrived in version 3
+        if image.scale != 1 && compositor.version() < 3 {
+            return None;
+        }
+        let buffer = shm_buffer(shm, qh, image).ok()?;
+        Some(DragIcon { surface: compositor.create_surface(qh, ()), buffer })
+    }
+}
+
+/// Show `image` on the icon. Called after `start_drag` has made the surface
+/// the drag's icon: the compositor takes the offset from the icon's commits
+/// (niri reads it only once the surface is its drag icon).
+fn show_icon(icon: &DragIcon, image: &IconImage) {
+    let surface = &icon.surface;
+    if image.scale != 1 {
+        surface.set_buffer_scale(image.scale);
+    }
+    let (dx, dy) = ICON_OFFSET;
+    // Version 5 moved the offset from attach to its own request
+    if surface.version() >= 5 {
+        surface.offset(dx, dy);
+        surface.attach(Some(&icon.buffer), 0, 0);
+    } else {
+        surface.attach(Some(&icon.buffer), dx, dy);
+    }
+    surface.damage(0, 0, image.width / image.scale, image.height / image.scale);
+    surface.commit();
+}
+
+/// A `wl_shm` buffer holding `image`.
+fn shm_buffer(shm: &WlShm, qh: &QueueHandle<State>, image: &IconImage) -> std::io::Result<WlBuffer> {
+    let size = i32::try_from(image.pixels.len()).map_err(|_| std::io::Error::other("drag icon too large"))?;
+    let fd = rustix::fs::memfd_create("f2filer-drag-icon", rustix::fs::MemfdFlags::CLOEXEC)?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(&image.pixels)?;
+    // The compositor maps its own copy of the fd: ours can close
+    let pool = shm.create_pool(file.as_fd(), size, qh, ());
+    let buffer =
+        pool.create_buffer(0, image.width, image.height, image.width * 4, wl_shm::Format::Argb8888, qh, ());
+    pool.destroy();
+    Ok(buffer)
 }
 
 impl DragSource {
@@ -157,9 +283,10 @@ impl DragSource {
         std::mem::take(&mut self.state.lock().events)
     }
 
-    /// Start dragging `paths` (absolute) out of the window. Must be called
-    /// while the left button that began the drag is still held.
-    pub fn start(&self, paths: &[PathBuf]) -> Result<(), String> {
+    /// Start dragging `paths` (absolute) out of the window, with `icon`
+    /// following the cursor. Must be called while the left button that began
+    /// the drag is still held.
+    pub fn start(&self, paths: &[PathBuf], icon: Option<&IconImage>) -> Result<(), String> {
         // Held throughout, so the dispatch thread cannot see this source's
         // events before the drag is recorded
         let mut state = self.state.lock();
@@ -183,11 +310,16 @@ impl DragSource {
         if manager.version() >= 3 {
             source.set_actions(DndAction::Copy);
         }
-        device.start_drag(Some(&source), &self.surface, None, serial);
+        let icon = icon.and_then(|image| Some((state.create_icon(&self.qh, image)?, image)));
+        device.start_drag(Some(&source), &self.surface, icon.as_ref().map(|(i, _)| &i.surface), serial);
+        if let Some((icon, image)) = &icon {
+            show_icon(icon, image);
+        }
+        let icon = icon.map(|(icon, _)| icon);
         // A drag the compositor never answered (it ignored the request):
         // forget it, the new press supersedes it
-        if let Some(old) = state.drag.replace(ActiveDrag { source, grabbed: false }) {
-            old.source.destroy();
+        if let Some(old) = state.drag.replace(ActiveDrag { source, icon, grabbed: false, accepted: false }) {
+            old.destroy();
         }
         match self.conn.flush() {
             // The requests stay queued; the next flush (here or winit's) sends them
@@ -308,6 +440,16 @@ impl Dispatch<WlRegistry, ()> for State {
             "wl_data_device_manager" if state.manager.is_none() => {
                 state.manager = Some(registry.bind(name, version.min(3), qh, ()));
             }
+            "wl_compositor" if state.compositor.is_none() => {
+                state.compositor = Some(registry.bind(name, version.min(5), qh, ()));
+            }
+            "wl_shm" if state.shm.is_none() => {
+                state.shm = Some(registry.bind(name, 1, qh, ()));
+            }
+            "wp_cursor_shape_manager_v1" if state.cursor_shape.is_none() => {
+                state.cursor_shape = Some(registry.bind(name, 1, qh, ()));
+                state.attach_cursor_device(qh);
+            }
             _ => return,
         }
         if let (Some(seat), Some(manager), None) = (&state.seat, &state.manager, &state.device) {
@@ -331,10 +473,15 @@ impl Dispatch<WlSeat, ()> for State {
         let has_pointer = caps.contains(wl_seat::Capability::Pointer);
         if has_pointer && state.pointer.is_none() {
             state.pointer = Some(seat.get_pointer(qh, ()));
+            state.attach_cursor_device(qh);
         } else if !has_pointer && let Some(pointer) = state.pointer.take() {
+            if let Some(device) = state.cursor_device.take() {
+                device.destroy();
+            }
             if pointer.version() >= 3 {
                 pointer.release();
             }
+            state.enter_serial = None;
             state.press_serial = None;
             state.button_down = false;
         }
@@ -379,8 +526,10 @@ impl Dispatch<WlPointer, ()> for State {
                 if let Some(drag) = state.drag.as_mut().filter(|d| !d.grabbed) {
                     drag.grabbed = true;
                     state.events.push(DragEvent::ReleasePointer);
+                    state.show_drag_cursor();
                 }
             }
+            wl_pointer::Event::Enter { serial, .. } => state.enter_serial = Some(serial),
             _ => {}
         }
     }
@@ -476,10 +625,27 @@ impl Dispatch<WlDataSource, Arc<[u8]>> for State {
             wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled => {
                 state.end_drag(source, false);
             }
+            // The window under the pointer changed, or changed its mind
+            wl_data_source::Event::Action { dnd_action } => {
+                if let Some(drag) = state.drag.as_mut().filter(|d| d.source == *source) {
+                    drag.accepted = matches!(dnd_action, WEnum::Value(a) if a.contains(DndAction::Copy));
+                    state.show_drag_cursor();
+                }
+            }
             _ => {}
         }
     }
 }
+
+wayland_client::delegate_noop!(State: WlCompositor);
+wayland_client::delegate_noop!(State: WlShmPool);
+wayland_client::delegate_noop!(State: WpCursorShapeManagerV1);
+wayland_client::delegate_noop!(State: WpCursorShapeDeviceV1);
+// Formats (argb8888 is always there), buffer releases (the one buffer lives
+// as long as the drag), the icon surface's outputs and scale
+wayland_client::delegate_noop!(State: ignore WlShm);
+wayland_client::delegate_noop!(State: ignore WlBuffer);
+wayland_client::delegate_noop!(State: ignore WlSurface);
 
 #[cfg(test)]
 mod tests {
