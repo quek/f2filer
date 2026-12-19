@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -12,6 +13,17 @@ const MAX_PREVIEW_SIZE: u32 = 1920;
 const CACHE_CAPACITY: usize = 20;
 /// Maximum image file size to attempt decoding (200 MB).
 const MAX_IMAGE_FILE_SIZE: u64 = 200 * 1024 * 1024;
+/// A frame delay of 0 means "as fast as possible"; browsers use ~100ms, so do we.
+const DEFAULT_FRAME_DELAY_MS: u32 = 100;
+/// How often a waiting player checks whether it was stopped or its frame was shown.
+const PLAYER_POLL: Duration = Duration::from_millis(20);
+
+const TEXTURE_OPTIONS: egui::TextureOptions = egui::TextureOptions {
+    magnification: egui::TextureFilter::Nearest,
+    minification: egui::TextureFilter::Linear,
+    wrap_mode: egui::TextureWrapMode::ClampToEdge,
+    mipmap_mode: None,
+};
 
 struct DecodedFrame {
     width: u32,
@@ -20,23 +32,105 @@ struct DecodedFrame {
     delay_ms: u32,
 }
 
-struct DecodedImage {
-    path: PathBuf,
-    frames: Vec<DecodedFrame>,
+impl DecodedFrame {
+    fn color_image(&self) -> egui::ColorImage {
+        egui::ColorImage::from_rgba_unmultiplied(
+            [self.width as usize, self.height as usize],
+            &self.rgba,
+        )
+    }
 }
 
-#[derive(Clone)]
-struct AnimFrame {
-    texture: egui::TextureHandle,
-    delay_ms: u32,
+/// What the loader thread hands back: the image, or the first frame of an
+/// animation (the rest is decoded while it plays, see `Player`).
+struct DecodedImage {
+    path: PathBuf,
+    frame: DecodedFrame,
+    animated: bool,
+}
+
+/// Plays an animation on a background thread. Frames are decoded one at a
+/// time as they are due, never all at once: a long animation is gigabytes of
+/// pixels (531 frames of 960x540 are 1.1 GB) and decoding them all takes
+/// seconds (tens of seconds in a debug build) before anything shows.
+/// The player hands over one frame at a time and waits until the UI has
+/// taken it, so a preview that is not on screen (another tab) costs nothing.
+struct Player {
+    next: Arc<Mutex<Option<DecodedFrame>>>,
+    stop: Arc<AtomicBool>,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl Player {
+    fn start(ctx: &egui::Context, path: &Path) -> Self {
+        let next = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_next, thread_stop) = (Arc::clone(&next), Arc::clone(&stop));
+        let (ctx, path) = (ctx.clone(), path.to_path_buf());
+        thread::spawn(move || play(&ctx, &path, &thread_next, &thread_stop));
+        Player { next, stop, texture: None }
+    }
+
+    /// The texture of the frame due now, if any frame arrived yet.
+    fn texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
+        if let Some(frame) = self.next.lock().take() {
+            let image = frame.color_image();
+            match &mut self.texture {
+                Some(texture) => texture.set(image, TEXTURE_OPTIONS),
+                None => self.texture = Some(ctx.load_texture("image_preview_anim", image, TEXTURE_OPTIONS)),
+            }
+        }
+        self.texture.as_ref()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The player thread: decode the animation frame by frame, hand each frame
+/// over when it is due, and loop until stopped.
+fn play(ctx: &egui::Context, path: &Path, next: &Mutex<Option<DecodedFrame>>, stop: &AtomicBool) {
+    let Some((data, ext)) = read_image_file(path) else { return };
+    let mut due = Instant::now();
+    loop {
+        let Some(frames) = animation_frames(ext.as_deref(), &data) else { return };
+        let mut played = 0;
+        for frame in frames {
+            let Ok(frame) = frame else { break };
+            let frame = to_decoded_frame(&frame);
+            // Wait until the frame is due and the previous one was taken
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let now = Instant::now();
+                if due <= now && next.lock().is_none() {
+                    break;
+                }
+                thread::sleep(due.saturating_duration_since(now).clamp(Duration::from_millis(1), PLAYER_POLL));
+            }
+            // Behind schedule (slow decode, or nobody was looking): carry on
+            // from now instead of rushing through the missed frames
+            due = due.max(Instant::now()) + Duration::from_millis(frame.delay_ms.into());
+            *next.lock() = Some(frame);
+            ctx.request_repaint();
+            played += 1;
+        }
+        // A file that stopped decoding before its first frame would spin
+        if played == 0 {
+            return;
+        }
+    }
 }
 
 pub struct ImagePreview {
     pub title: String,
-    frames: Vec<AnimFrame>,
+    texture: egui::TextureHandle,
     image_size: [f32; 2],
-    start_time: Instant,
-    total_duration_ms: u32,
+    player: Option<Player>,
 }
 
 pub struct ImageCache {
@@ -48,11 +142,27 @@ pub struct ImageCache {
     wanted_mtime: Option<std::time::SystemTime>,
 }
 
+/// The image, or the first frame of an animation (an animation is played
+/// from the file each time it is shown, so only one frame is kept).
 struct CacheEntry {
-    frames: Vec<AnimFrame>,
+    texture: egui::TextureHandle,
     image_size: [f32; 2],
-    total_duration_ms: u32,
+    animated: bool,
     mtime: Option<std::time::SystemTime>,
+}
+
+impl CacheEntry {
+    fn preview(&self, ctx: &egui::Context, path: &Path) -> ImagePreview {
+        ImagePreview {
+            title: path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            texture: self.texture.clone(),
+            image_size: self.image_size,
+            player: self.animated.then(|| Player::start(ctx, path)),
+        }
+    }
 }
 
 impl ImageCache {
@@ -78,27 +188,17 @@ impl ImageCache {
         self.wanted_mtime = mtime;
 
         // Invalidate cache entry if mtime changed
-        if let Some(entry) = self.entries.get(&key) {
-            if entry.mtime != mtime {
-                self.entries.remove(&key);
-                self.order.retain(|p| p != &key);
-            }
+        if self.entries.get(&key).is_some_and(|entry| entry.mtime != mtime) {
+            self.entries.remove(&key);
+            self.order.retain(|p| p != &key);
         }
 
         // Cache hit
         if let Some(entry) = self.entries.get(&key) {
+            let preview = entry.preview(ctx, path);
             self.order.retain(|p| p != &key);
             self.order.push(key);
-
-            let frames = entry.frames.clone();
-
-            return Some(ImagePreview {
-                title: path.file_name()?.to_string_lossy().to_string(),
-                frames,
-                image_size: entry.image_size,
-                start_time: Instant::now(),
-                total_duration_ms: entry.total_duration_ms,
-            });
+            return Some(preview);
         }
 
         // Already loading this path
@@ -124,116 +224,73 @@ impl ImageCache {
     /// Check if background loading finished. Call each frame.
     /// Only returns the preview if the loaded path matches what is currently wanted.
     pub fn poll_loaded(&mut self, ctx: &egui::Context) -> Option<ImagePreview> {
-        let decoded = {
-            self.loading.lock().take()?
+        let decoded = self.loading.lock().take()?;
+        let path = decoded.path;
+        let frame = &decoded.frame;
+        let texture = ctx.load_texture(
+            path.to_string_lossy(),
+            frame.color_image(),
+            TEXTURE_OPTIONS,
+        );
+        let entry = CacheEntry {
+            texture,
+            image_size: [frame.width as f32, frame.height as f32],
+            animated: decoded.animated,
+            mtime: self.wanted_mtime,
         };
 
-        let path = decoded.path.clone();
-        let title = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        if decoded.frames.is_empty() {
-            self.loading_path = None;
-            return None;
-        }
-
-        let image_size = [
-            decoded.frames[0].width as f32,
-            decoded.frames[0].height as f32,
-        ];
-
-        let mut anim_frames = Vec::with_capacity(decoded.frames.len());
-        let mut total_duration_ms = 0u32;
-
-        for (i, frame) in decoded.frames.iter().enumerate() {
-            let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                [frame.width as usize, frame.height as usize],
-                &frame.rgba,
-            );
-
-            let texture = ctx.load_texture(
-                format!("{}#frame{}", path.to_string_lossy(), i),
-                color_image,
-                egui::TextureOptions {
-                    magnification: egui::TextureFilter::Nearest,
-                    minification: egui::TextureFilter::Linear,
-                    ..Default::default()
-                },
-            );
-
-            total_duration_ms += frame.delay_ms;
-            anim_frames.push(AnimFrame {
-                texture,
-                delay_ms: frame.delay_ms,
-            });
-        }
+        // Only show it if this is still what the user wants
+        let preview = (self.wanted_path.as_ref() == Some(&path)).then(|| entry.preview(ctx, &path));
 
         // Cache it
         if self.order.len() >= CACHE_CAPACITY {
-            if let Some(oldest) = self.order.first().cloned() {
-                self.entries.remove(&oldest);
-                self.order.remove(0);
-            }
+            let oldest = self.order.remove(0);
+            self.entries.remove(&oldest);
         }
-
-        self.entries.insert(
-            path.clone(),
-            CacheEntry {
-                frames: anim_frames.clone(),
-                image_size,
-                total_duration_ms,
-                mtime: self.wanted_mtime,
-            },
-        );
-        self.order.push(path.clone());
+        self.entries.insert(path.clone(), entry);
+        self.order.push(path);
         self.loading_path = None;
 
-        // Only return if this is still what the user wants
-        if self.wanted_path.as_ref() == Some(&path) {
-            Some(ImagePreview {
-                title,
-                frames: anim_frames,
-                image_size,
-                start_time: Instant::now(),
-                total_duration_ms,
-            })
-        } else {
-            None
-        }
+        preview
     }
 }
 
-fn decode_image(path: &Path) -> Option<DecodedImage> {
-    // Skip files larger than MAX_IMAGE_FILE_SIZE to avoid excessive memory usage,
-    // and anything that is not a regular file (a FIFO would block this thread)
+/// Read an image file for decoding, with its lowercased extension. Skips
+/// files larger than MAX_IMAGE_FILE_SIZE to avoid excessive memory usage, and
+/// anything that is not a regular file (a FIFO would block this thread).
+fn read_image_file(path: &Path) -> Option<(Vec<u8>, Option<String>)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_SIZE {
         return None;
     }
     let data = std::fs::read(path).ok()?;
-
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase());
+    Some((data, ext))
+}
+
+fn decode_image(path: &Path) -> Option<DecodedImage> {
+    let (data, ext) = read_image_file(path)?;
 
     // SVG
     if ext.as_deref() == Some("svg") {
         return decode_svg(path, &data);
     }
 
-    // GIF with animation
-    if ext.as_deref() == Some("gif") {
-        if let Some(decoded) = decode_gif_frames(path, &data) {
-            if decoded.frames.len() > 1 {
-                return Some(decoded);
-            }
-        }
+    // Animated GIF / WebP: the first frame now, the rest while playing
+    if let Some(mut frames) = animation_frames(ext.as_deref(), &data)
+        && let (Some(Ok(first)), Some(Ok(_))) = (frames.next(), frames.next())
+    {
+        return Some(DecodedImage {
+            path: path.to_path_buf(),
+            frame: to_decoded_frame(&first),
+            animated: true,
+        });
     }
 
-    // Static image (or single-frame GIF)
+    // Static image (or single-frame animation)
     let img = image::load_from_memory(&data).ok()?;
     let img = if img.width() > MAX_PREVIEW_SIZE || img.height() > MAX_PREVIEW_SIZE {
         img.thumbnail(MAX_PREVIEW_SIZE, MAX_PREVIEW_SIZE)
@@ -246,12 +303,13 @@ fn decode_image(path: &Path) -> Option<DecodedImage> {
 
     Some(DecodedImage {
         path: path.to_path_buf(),
-        frames: vec![DecodedFrame {
+        frame: DecodedFrame {
             width: w,
             height: h,
             rgba: rgba.into_raw(),
             delay_ms: 0,
-        }],
+        },
+        animated: false,
     })
 }
 
@@ -287,71 +345,69 @@ fn decode_svg(path: &Path, data: &[u8]) -> Option<DecodedImage> {
 
     Some(DecodedImage {
         path: path.to_path_buf(),
-        frames: vec![DecodedFrame {
+        frame: DecodedFrame {
             width: w,
             height: h,
             rgba,
             delay_ms: 0,
-        }],
+        },
+        animated: false,
     })
 }
 
-fn decode_gif_frames(path: &Path, data: &[u8]) -> Option<DecodedImage> {
-    use image::codecs::gif::GifDecoder;
+/// The frames of a GIF or WebP, decoded lazily as the iterator advances.
+/// `None` for other formats and for still WebP images.
+fn animation_frames<'a>(ext: Option<&str>, data: &'a [u8]) -> Option<image::Frames<'a>> {
     use image::AnimationDecoder;
+    use image::codecs::gif::GifDecoder;
+    use image::codecs::webp::WebPDecoder;
 
-    let decoder = GifDecoder::new(Cursor::new(data)).ok()?;
-    let raw_frames: Vec<_> = decoder.into_frames().collect_frames().ok()?;
-
-    if raw_frames.is_empty() {
-        return None;
+    match ext? {
+        "gif" => Some(GifDecoder::new(Cursor::new(data)).ok()?.into_frames()),
+        "webp" => {
+            let decoder = WebPDecoder::new(Cursor::new(data)).ok()?;
+            // image-webp's read_frame asserts the image is animated
+            decoder.has_animation().then(|| decoder.into_frames())
+        }
+        _ => None,
     }
+}
 
-    let mut frames = Vec::with_capacity(raw_frames.len());
+/// A composited animation frame, scaled down to MAX_PREVIEW_SIZE.
+fn to_decoded_frame(frame: &image::Frame) -> DecodedFrame {
+    let (num, den) = frame.delay().numer_denom_ms();
+    let delay_ms = match num.checked_div(den) {
+        None | Some(0) => DEFAULT_FRAME_DELAY_MS,
+        Some(ms) => ms,
+    };
 
-    for frame in &raw_frames {
-        let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = if den > 0 { num / den } else { 100 };
-        // GIF spec: 0 delay means "as fast as possible", use 100ms default
-        let delay_ms = if delay_ms == 0 { 100 } else { delay_ms };
+    let buffer = frame.buffer();
+    let (w, h) = buffer.dimensions();
+    let (width, height, rgba) = if w > MAX_PREVIEW_SIZE || h > MAX_PREVIEW_SIZE {
+        let img = image::DynamicImage::ImageRgba8(buffer.clone());
+        let buf = img.thumbnail(MAX_PREVIEW_SIZE, MAX_PREVIEW_SIZE).to_rgba8();
+        let (rw, rh) = buf.dimensions();
+        (rw, rh, buf.into_raw())
+    } else {
+        (w, h, buffer.as_raw().clone())
+    };
 
-        let rgba_image = frame.buffer();
-        let (w, h) = rgba_image.dimensions();
-
-        // Resize if needed
-        let (final_w, final_h, final_rgba) =
-            if w > MAX_PREVIEW_SIZE || h > MAX_PREVIEW_SIZE {
-                let img = image::DynamicImage::ImageRgba8(rgba_image.clone());
-                let resized = img.thumbnail(MAX_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
-                let buf = resized.to_rgba8();
-                let (rw, rh) = buf.dimensions();
-                (rw, rh, buf.into_raw())
-            } else {
-                (w, h, rgba_image.as_raw().clone())
-            };
-
-        frames.push(DecodedFrame {
-            width: final_w,
-            height: final_h,
-            rgba: final_rgba,
-            delay_ms,
-        });
-    }
-
-    Some(DecodedImage {
-        path: path.to_path_buf(),
-        frames,
-    })
+    DecodedFrame { width, height, rgba, delay_ms }
 }
 
 impl ImagePreview {
-    pub fn ui(&self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        // An animation shows its first frame until the player has one
+        let texture = self
+            .player
+            .as_mut()
+            .and_then(|p| p.texture(ui.ctx()))
+            .unwrap_or(&self.texture)
+            .id();
+
         ui.vertical(|ui| {
             ui.strong(&self.title);
             ui.separator();
-
-            let frame_idx = self.current_frame_index();
-            let frame = &self.frames[frame_idx];
 
             egui::ScrollArea::both().show(ui, |ui| {
                 let available = ui.available_size();
@@ -364,56 +420,9 @@ impl ImagePreview {
                     self.image_size[1] * scale,
                 );
 
-                ui.image(egui::load::SizedTexture::new(
-                    frame.texture.id(),
-                    display_size,
-                ));
+                ui.image(egui::load::SizedTexture::new(texture, display_size));
             });
-
-            // Request repaint for animation
-            if self.frames.len() > 1 {
-                let next_delay = self.ms_until_next_frame();
-                ui.ctx().request_repaint_after(
-                    std::time::Duration::from_millis(next_delay as u64),
-                );
-            }
         });
-    }
-
-    fn current_frame_index(&self) -> usize {
-        if self.frames.len() <= 1 || self.total_duration_ms == 0 {
-            return 0;
-        }
-
-        let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
-        let elapsed_in_cycle = elapsed_ms % self.total_duration_ms;
-
-        let mut accum = 0u32;
-        for (i, frame) in self.frames.iter().enumerate() {
-            accum += frame.delay_ms;
-            if elapsed_in_cycle < accum {
-                return i;
-            }
-        }
-        self.frames.len() - 1
-    }
-
-    fn ms_until_next_frame(&self) -> u32 {
-        if self.frames.len() <= 1 || self.total_duration_ms == 0 {
-            return 100;
-        }
-
-        let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
-        let elapsed_in_cycle = elapsed_ms % self.total_duration_ms;
-
-        let mut accum = 0u32;
-        for frame in &self.frames {
-            accum += frame.delay_ms;
-            if elapsed_in_cycle < accum {
-                return (accum - elapsed_in_cycle).max(1);
-            }
-        }
-        1
     }
 }
 
@@ -426,4 +435,151 @@ pub fn is_image_file(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| IMAGE_EXTENSIONS.contains(&e.to_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A still lossless WebP of a single colour.
+    fn still_webp(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let pixels: Vec<u8> = rgba.repeat((w * h) as usize);
+        let mut out = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+            .encode(&pixels, w, h, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        out
+    }
+
+    fn chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut c = fourcc.to_vec();
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            c.push(0);
+        }
+        c
+    }
+
+    fn u24(v: u32) -> [u8; 3] {
+        let b = v.to_le_bytes();
+        [b[0], b[1], b[2]]
+    }
+
+    /// The VP8L chunk (header included) of a still WebP.
+    fn vp8l_chunk(webp: &[u8]) -> Vec<u8> {
+        let mut pos = 12;
+        while pos + 8 <= webp.len() {
+            let len = u32::from_le_bytes(webp[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let end = pos + 8 + len + len % 2;
+            if &webp[pos..pos + 4] == b"VP8L" {
+                return webp[pos..end.min(webp.len())].to_vec();
+            }
+            pos = end;
+        }
+        panic!("no VP8L chunk");
+    }
+
+    /// An animated WebP whose frames are full-canvas single-colour images.
+    fn animated_webp(w: u32, h: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {
+        let mut vp8x = vec![0x10 | 0x02, 0, 0, 0]; // alpha + animation
+        vp8x.extend_from_slice(&u24(w - 1));
+        vp8x.extend_from_slice(&u24(h - 1));
+        let mut body = b"WEBP".to_vec();
+        body.extend(chunk(b"VP8X", &vp8x));
+        body.extend(chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]));
+        for &(rgba, duration) in frames {
+            let mut anmf = Vec::new();
+            anmf.extend_from_slice(&u24(0));
+            anmf.extend_from_slice(&u24(0));
+            anmf.extend_from_slice(&u24(w - 1));
+            anmf.extend_from_slice(&u24(h - 1));
+            anmf.extend_from_slice(&u24(duration));
+            anmf.push(0);
+            anmf.extend(vp8l_chunk(&still_webp(w, h, rgba)));
+            body.extend(chunk(b"ANMF", &anmf));
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    /// image-webp blends frames onto the canvas, which may round by one
+    fn near(px: &[u8], want: [u8; 4]) -> bool {
+        px.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 1)
+    }
+
+    #[test]
+    fn animated_webp_decodes_every_frame() {
+        let data = animated_webp(4, 3, &[(RED, 50), (BLUE, 0)]);
+        let frames: Vec<_> = animation_frames(Some("webp"), &data)
+            .unwrap()
+            .map(|f| to_decoded_frame(&f.unwrap()))
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!((frames[0].width, frames[0].height, frames[0].delay_ms), (4, 3, 50));
+        assert!(near(&frames[0].rgba[..4], RED), "{:?}", &frames[0].rgba[..4]);
+        assert_eq!(frames[1].delay_ms, DEFAULT_FRAME_DELAY_MS);
+        assert!(near(&frames[1].rgba[..4], BLUE), "{:?}", &frames[1].rgba[..4]);
+    }
+
+    #[test]
+    fn loader_decodes_only_what_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let anim = dir.path().join("a.WEBP");
+        std::fs::write(&anim, animated_webp(4, 3, &[(RED, 50), (BLUE, 50)])).unwrap();
+        let decoded = decode_image(&anim).unwrap();
+        assert!(decoded.animated);
+        assert!(near(&decoded.frame.rgba[..4], RED));
+
+        // read_frame asserts on a still image, so this must not reach into_frames
+        let still = dir.path().join("s.webp");
+        std::fs::write(&still, still_webp(2, 2, BLUE)).unwrap();
+        assert!(animation_frames(Some("webp"), &std::fs::read(&still).unwrap()).is_none());
+        let decoded = decode_image(&still).unwrap();
+        assert!(!decoded.animated);
+        assert_eq!((decoded.frame.width, decoded.frame.height), (2, 2));
+    }
+
+    /// The frame the player hands over next, waiting up to a second for it.
+    fn next_frame(player: &Player) -> DecodedFrame {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(frame) = player.next.lock().take() {
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "no frame from the player");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn player_hands_over_frames_in_order_and_loops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.webp");
+        std::fs::write(&path, animated_webp(4, 3, &[(RED, 20), (BLUE, 20)])).unwrap();
+        let player = Player::start(&egui::Context::default(), &path);
+        for want in [RED, BLUE, RED, BLUE] {
+            let frame = next_frame(&player);
+            assert!(near(&frame.rgba[..4], want), "{:?}", &frame.rgba[..4]);
+        }
+
+        // Waits for the frame to be taken instead of decoding ahead
+        thread::sleep(Duration::from_millis(100));
+        let frame = player.next.lock().take().unwrap();
+        assert!(near(&frame.rgba[..4], RED));
+        assert!(player.next.lock().is_none());
+
+        // Dropping the preview stops the thread: no frame arrives any more
+        let next = Arc::clone(&player.next);
+        drop(player);
+        thread::sleep(Duration::from_millis(100));
+        next.lock().take();
+        thread::sleep(Duration::from_millis(100));
+        assert!(next.lock().is_none());
+    }
 }

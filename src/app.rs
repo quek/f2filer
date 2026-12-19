@@ -227,6 +227,11 @@ impl TabState {
 
         if image_viewer::is_image_file(&entry.path) {
             self.preview_load = None;
+            // Already shown (a refresh of the folder): keep an animation
+            // playing instead of starting it over
+            if self.image_preview.is_some() && self.preview_source.as_ref() == Some(&source) {
+                return;
+            }
             self.clear_previews_except(PreviewKind::Image);
             self.image_preview = self.image_cache.get_or_load(ctx, &entry.path, entry.modified);
             self.preview_source = Some(source);
@@ -1348,7 +1353,7 @@ impl eframe::App for F2App {
             let right_panel = &mut tab.right_panel;
             let text_preview = &tab.text_preview;
             let archive_preview = &tab.archive_preview;
-            let image_preview = &tab.image_preview;
+            let image_preview = &mut tab.image_preview;
             let audio_preview = &mut tab.audio_preview;
             let video_preview = &mut tab.video_preview;
             let left_is_inactive = active == ActivePanel::Right;
@@ -1376,7 +1381,7 @@ impl eframe::App for F2App {
                                 vp.ui(ui);
                             } else if let Some(ap) = audio_preview.as_mut() {
                                 ap.ui(ui);
-                            } else if let Some(ip) = image_preview.as_ref() {
+                            } else if let Some(ip) = image_preview.as_mut() {
                                 ip.ui(ui);
                             } else if let Some(arp) = archive_preview.as_ref() {
                                 arp.ui(ui);
@@ -1412,7 +1417,7 @@ impl eframe::App for F2App {
                                 vp.ui(ui);
                             } else if let Some(ap) = audio_preview.as_mut() {
                                 ap.ui(ui);
-                            } else if let Some(ip) = image_preview.as_ref() {
+                            } else if let Some(ip) = image_preview.as_mut() {
                                 ip.ui(ui);
                             } else if let Some(arp) = archive_preview.as_ref() {
                                 arp.ui(ui);
