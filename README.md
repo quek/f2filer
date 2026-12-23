@@ -84,7 +84,7 @@ cargo run
 ### Nix（NixOS など）
 
 ```bash
-nix develop   # 開発シェル（cargo build / cargo run / cargo test）
+nix develop   # 開発シェル（cargo build / cargo run / cargo test）。direnv なら初回に direnv allow するだけ（nixpkgs は OS の版になる）
 nix build     # パッケージ（result/bin/f2filer、デスクトップエントリとアイコン付き）
 nix run       # ビルドして起動
 ```

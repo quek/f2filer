@@ -4,3 +4,4 @@ nul
 PLAN.md
 .claude/settings.local.json
 /result
+/.direnv/

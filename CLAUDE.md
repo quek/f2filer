@@ -24,10 +24,11 @@ Note: MSYS2 bash環境から `make` を実行すると `link.exe` が `C:\WINDOW
 ### Linux (NixOS)
 
 ```bash
-nix develop --command cargo build    # cargo test / cargo clippy も同様
+direnv exec . cargo build            # cargo test / cargo clippy も同様
 nix build                            # パッケージ（サンドボックス内で cargo test も走る）
 ```
 
+- `direnv exec` の nixpkgs は OS の版（`.envrc`）。素の `nix develop` は `flake.lock` の版なので、混ぜるとビルドし直しになる
 - devShell の `target/debug/f2filer` は `LD_LIBRARY_PATH`（devShell が設定）に依存する。devShell 外で動かすなら `nix build` の `result/bin/f2filer`（RUNPATH 付き）を使う
 - ゴミ箱を使うテスト（`delete_to_trash`、Undo/Redo など）は `file_ops::tests::with_isolated_trash` で書く（テストバイナリの子プロセスで `XDG_DATA_HOME` を一時ディレクトリに向けて実行するので、そのまま `cargo test` してもユーザーのゴミ箱を汚さない）。マウントが要るテストは `file_ops::tests::run_in_mount_namespace`（`unshare -rm`。使えない Nix サンドボックスではスキップ）。念のため `cargo test` 自体も `XDG_DATA_HOME=$(mktemp -d)` で実行してよい
 - **GUI の動作確認はユーザーのデスクトップ・設定・クリップボードを触らない隔離環境で行う**: `XDG_CONFIG_HOME`/`XDG_DATA_HOME` を一時ディレクトリに向け、X11 は `Xvfb` + `xdotool`/`xclip`/`import`、Wayland は独自の `XDG_RUNTIME_DIR` で `WLR_BACKENDS=headless WLR_RENDERER=pixman sway`（`xwayland disable`）+ `wtype`/`wl-paste`/`grim`。`wtype` はプロセスごとに仮想キーボードとキーマップを作り直すため起動直後のキーが約半数落ちる——**一連のキーは1つの `wtype` プロセスにまとめる**（`-P a -s 100 -p a -s 900 ...`）。落ちたキーをアプリのバグと誤認しないこと
