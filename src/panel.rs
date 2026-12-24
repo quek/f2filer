@@ -7,7 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 
-use crate::file_item::{read_directory, read_directory_recursive_streaming, FileItem, LinkLookups};
+use crate::file_item::{
+    mode_string, read_directory, read_directory_recursive_streaming, AccountNames, FileItem, LinkLookups, UnixAttrs,
+};
 use crate::sort::{sort_entries, SortKey, SortOrder};
 
 /// Display width of a character (2 for CJK/fullwidth, 1 otherwise).
@@ -167,12 +169,13 @@ fn truncate_middle(s: &str, max_width: usize) -> String {
     truncate_middle_px(s, max_width as f32, |c| char_display_width(c) as f32)
 }
 
-/// Check if any file entry's size on disk differs from the in-memory value.
+/// Check if any file entry's size, permissions or owner on disk differ from
+/// the in-memory values (none of these change the directory's mtime).
 /// Uses `symlink_metadata` (fresh lstat call per file) to bypass any directory
 /// cache. Symlinks are skipped: their listed size is the target's, and this
 /// runs on the UI thread every 2 s, where stat()ing through a link would block
 /// for as long as the filesystem it points into does.
-fn any_entry_size_changed(entries: &[FileItem]) -> bool {
+fn any_entry_changed(entries: &[FileItem]) -> bool {
     for item in entries {
         if item.name == ".." || item.is_dir || item.is_special || item.is_symlink {
             continue;
@@ -180,11 +183,65 @@ fn any_entry_size_changed(entries: &[FileItem]) -> bool {
         let Ok(meta) = item.path.symlink_metadata() else {
             continue;
         };
-        if meta.len() != item.size {
+        if meta.len() != item.size || UnixAttrs::of(&meta) != item.attrs {
             return true;
         }
     }
     false
+}
+
+/// Horizontal layout of the file list, as offsets from its left edge; shared
+/// by the header and the rows. A column that is not shown is None.
+struct Columns {
+    pad: f32,
+    name_w: f32,
+    ext_w: f32,
+    size_w: f32,
+    date_w: f32,
+    owner_w: f32,
+    ext_x: f32,
+    size_right_x: Option<f32>,
+    date_x: Option<f32>,
+    mode_x: Option<f32>,
+    owner_x: Option<f32>,
+}
+
+impl Columns {
+    /// Ext/Size fixed, Date and Mode measured from actual text, Name gets the
+    /// rest of `width`. `mode_text_w` is given when the permissions and owner
+    /// are shown: where that leaves too little for the name (panels side by
+    /// side), they take the place of the date, then also of the size.
+    fn new(width: f32, char_w: f32, date_text_w: f32, mode_text_w: Option<f32>) -> Self {
+        const EXT_W: f32 = 90.0;
+        const SIZE_W: f32 = 90.0;
+        const MIN_NAME_W: f32 = 100.0;
+        let pad = char_w; // padding between data columns
+        let date_w = date_text_w + pad * 2.0;
+        // Room for "user:group" of about the date's length; longer is truncated
+        let (mode_w, owner_w) = mode_text_w.map_or((0.0, 0.0), |w| (w + pad * 2.0, date_w));
+        let rest = width - EXT_W - mode_w - owner_w;
+        let comfortable = MIN_NAME_W.max(char_w * 12.0);
+        let show_date = mode_text_w.is_none() || rest - SIZE_W - date_w >= comfortable;
+        let show_size = show_date || rest - SIZE_W >= comfortable;
+        let size_end = if show_size { SIZE_W } else { 0.0 };
+        let date_end = size_end + if show_date { date_w } else { 0.0 };
+        let name_w = (rest - date_end).max(MIN_NAME_W);
+        let ext_end = name_w + EXT_W;
+        let attrs_x = ext_end + date_end + pad;
+        Columns {
+            pad,
+            name_w,
+            ext_w: EXT_W,
+            size_w: SIZE_W,
+            date_w,
+            owner_w,
+            ext_x: name_w + pad,
+            size_right_x: show_size.then_some(ext_end + size_end - pad),
+            date_x: show_date.then_some(ext_end + size_end + pad),
+            mode_x: mode_text_w.map(|_| attrs_x),
+            owner_x: mode_text_w.map(|_| attrs_x + mode_w),
+        }
+    }
 }
 
 pub struct FilePanel {
@@ -820,8 +877,8 @@ impl FilePanel {
             .ok();
         if current_mtime == self.last_dir_modified {
             // Directory mtime unchanged (no file add/remove).
-            // Check if any file's on-disk size differs from our in-memory entries.
-            if !any_entry_size_changed(&self.entries) {
+            // Check if any file's on-disk size or attributes differ from our in-memory entries.
+            if !any_entry_changed(&self.entries) {
                 return links_applied;
             }
         }
@@ -909,6 +966,7 @@ impl FilePanel {
         ui: &mut egui::Ui,
         is_active: bool,
         id_salt: &str,
+        attributes: Option<&AccountNames>,
     ) {
         let panel_id = egui::Id::new(id_salt);
         if self.repaint_ctx.is_none() {
@@ -993,18 +1051,13 @@ impl FilePanel {
         let mut sort_clicked: Option<SortKey> = None;
         let headers = self.header_labels();
 
-        // Column widths: Ext/Size fixed, Date measured from actual text, Name gets the rest
         let font_id = egui::TextStyle::Monospace.resolve(ui.style());
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font_id, 'W'));
-        let col_pad = char_w; // padding between data columns
-        let date_text_w = ui.fonts_mut(|f| {
-            f.layout_no_wrap("0000-00-00 00:00".to_string(), font_id.clone(), egui::Color32::WHITE).rect.width()
-        });
-        let ext_w = 90.0f32;
-        let size_w = 90.0f32;
-        let date_w = date_text_w + col_pad * 2.0; // text width + padding
+        let text_w = |text: &str| {
+            ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), egui::Color32::WHITE).rect.width())
+        };
         let w = ui.available_width();
-        let name_w = (w - ext_w - size_w - date_w).max(100.0);
+        let cols = Columns::new(w, char_w, text_w("0000-00-00 00:00"), attributes.map(|_| text_w("drwxrwxrwx")));
 
         // Draw headers at same pixel positions as data rows (no ui.horizontal wrapper)
         let hdr_h = 22.0;
@@ -1013,40 +1066,41 @@ impl FilePanel {
         let y = hdr_rect.center().y;
         let strong_color = ui.visuals().strong_text_color();
 
-        // Column positions (shared with data rows below)
-        let ext_x = x0 + name_w + col_pad;
-        let size_right_x = x0 + name_w + ext_w + size_w - col_pad;
-        let date_x = x0 + name_w + ext_w + size_w + col_pad;
-
         // Click regions for sorting
-        let name_rect = egui::Rect::from_min_size(hdr_rect.min, egui::vec2(name_w + col_pad, hdr_h));
-        let ext_rect = egui::Rect::from_min_size(egui::pos2(ext_x, hdr_rect.min.y), egui::vec2(ext_w, hdr_h));
-        let size_rect = egui::Rect::from_min_size(egui::pos2(x0 + name_w + ext_w, hdr_rect.min.y), egui::vec2(size_w, hdr_h));
-        let date_rect = egui::Rect::from_min_size(egui::pos2(date_x, hdr_rect.min.y), egui::vec2(date_w, hdr_h));
+        let hdr_cell = |x: f32, w: f32| {
+            egui::Rect::from_min_size(egui::pos2(x0 + x, hdr_rect.min.y), egui::vec2(w, hdr_h))
+        };
+        let sort_cells = [
+            (SortKey::Name, "sort_name", Some(hdr_cell(0.0, cols.name_w + cols.pad))),
+            (SortKey::Extension, "sort_ext", Some(hdr_cell(cols.ext_x, cols.ext_w))),
+            (SortKey::Size, "sort_size", cols.size_right_x.map(|x| hdr_cell(x + cols.pad - cols.size_w, cols.size_w))),
+            (SortKey::Date, "sort_date", cols.date_x.map(|x| hdr_cell(x, cols.date_w - cols.pad))),
+        ];
 
         // Salted per panel: egui gives both `columns` children the same ui.id(),
         // and with shared ids a click on the right header sorted both panels
         // while the left header did nothing
-        if ui.interact(name_rect, panel_id.with("sort_name"), egui::Sense::click()).clicked() {
-            sort_clicked = Some(SortKey::Name);
-        }
-        if ui.interact(ext_rect, panel_id.with("sort_ext"), egui::Sense::click()).clicked() {
-            sort_clicked = Some(SortKey::Extension);
-        }
-        if ui.interact(size_rect, panel_id.with("sort_size"), egui::Sense::click()).clicked() {
-            sort_clicked = Some(SortKey::Size);
-        }
-        if ui.interact(date_rect, panel_id.with("sort_date"), egui::Sense::click()).clicked() {
-            sort_clicked = Some(SortKey::Date);
+        for (key, id, cell) in sort_cells {
+            if cell.is_some_and(|rect| ui.interact(rect, panel_id.with(id), egui::Sense::click()).clicked()) {
+                sort_clicked = Some(key);
+            }
         }
 
         // Render header text at exact data column positions (cached, no per-frame alloc)
         let painter = ui.painter();
         let (left, right) = (egui::Align::LEFT, egui::Align::RIGHT);
         paint_row_text(painter, x0, left, y, &headers[0], &font_id, strong_color);
-        paint_row_text(painter, ext_x, left, y, &headers[1], &font_id, strong_color);
-        paint_row_text(painter, size_right_x, right, y, &headers[2], &font_id, strong_color);
-        paint_row_text(painter, date_x, left, y, &headers[3], &font_id, strong_color);
+        paint_row_text(painter, x0 + cols.ext_x, left, y, &headers[1], &font_id, strong_color);
+        for (x, align, text) in [
+            (cols.size_right_x, right, headers[2].as_str()),
+            (cols.date_x, left, headers[3].as_str()),
+            (cols.mode_x, left, "Mode"),
+            (cols.owner_x, left, "Owner"),
+        ] {
+            if let Some(x) = x {
+                paint_row_text(painter, x0 + x, align, y, text, &font_id, strong_color);
+            }
+        }
 
         if let Some(key) = sort_clicked {
             self.set_sort(key);
@@ -1140,9 +1194,7 @@ impl FilePanel {
                     let full_name = format!("{}{}", mark, name_display);
 
                     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
-                    let char_width = ui.fonts_mut(|f| f.glyph_width(&font_id, 'W'));
-                    let col_pad = char_width; // 1 character width padding between columns
-                    let name_text = truncate_middle_px(&full_name, name_w - col_pad, |c| {
+                    let name_text = truncate_middle_px(&full_name, cols.name_w - cols.pad, |c| {
                         ui.fonts_mut(|f| f.glyph_width(&font_id, c))
                     });
                     let name_truncated = name_text.len() != full_name.len();
@@ -1150,29 +1202,40 @@ impl FilePanel {
                     let x0 = row_rect.min.x;
                     let y_center = row_rect.center().y;
 
-                    // Column positions with padding
-                    let ext_x = x0 + name_w + col_pad;
-                    let size_right_x = x0 + name_w + ext_w + size_w - col_pad;
-                    let date_x = x0 + name_w + ext_w + size_w + col_pad;
-
                     // Name column (left-aligned)
                     let (left, right) = (egui::Align::LEFT, egui::Align::RIGHT);
                     paint_row_text(ui.painter(), x0, left, y_center, &name_text, &font_id, text_color);
 
                     // Ext column (left-aligned, shows <DIR> for directories)
-                    let (ext_text, ext_truncated) = truncate_end_px(entry.formatted_ext(), ext_w - col_pad, |c| {
+                    let (ext_text, ext_truncated) = truncate_end_px(entry.formatted_ext(), cols.ext_w - cols.pad, |c| {
                         ui.fonts_mut(|f| f.glyph_width(&font_id, c))
                     });
                     if is_cursor && (name_truncated || ext_truncated) {
                         cursor_full_name = Some(entry.name.clone());
                     }
-                    paint_row_text(ui.painter(), ext_x, left, y_center, &ext_text, &font_id, text_color);
+                    paint_row_text(ui.painter(), x0 + cols.ext_x, left, y_center, &ext_text, &font_id, text_color);
 
                     // Size column (right-aligned)
-                    paint_row_text(ui.painter(), size_right_x, right, y_center, entry.formatted_size(), &font_id, text_color);
+                    if let Some(x) = cols.size_right_x {
+                        paint_row_text(ui.painter(), x0 + x, right, y_center, entry.formatted_size(), &font_id, text_color);
+                    }
 
                     // Date column (left-aligned)
-                    paint_row_text(ui.painter(), date_x, left, y_center, entry.formatted_date(), &font_id, text_color);
+                    if let Some(x) = cols.date_x {
+                        paint_row_text(ui.painter(), x0 + x, left, y_center, entry.formatted_date(), &font_id, text_color);
+                    }
+
+                    // Permissions and owner columns (left-aligned)
+                    if let (Some(names), Some(attrs), Some(mode_x), Some(owner_x)) =
+                        (attributes, &entry.attrs, cols.mode_x, cols.owner_x)
+                    {
+                        let mode = mode_string(attrs.mode);
+                        paint_row_text(ui.painter(), x0 + mode_x, left, y_center, &mode, &font_id, text_color);
+                        let owner = truncate_middle_px(&names.owner_label(attrs), cols.owner_w - cols.pad, |c| {
+                            ui.fonts_mut(|f| f.glyph_width(&font_id, c))
+                        });
+                        paint_row_text(ui.painter(), x0 + owner_x, left, y_center, &owner, &font_id, text_color);
+                    }
 
                     // Advance layout (click to move cursor, drag for OLE drag-and-drop)
                     let response = ui.allocate_rect(row_rect, egui::Sense::click_and_drag());
@@ -1248,6 +1311,7 @@ mod tests {
             extension: String::new(),
             cached_size: String::new(),
             cached_date: String::new(),
+            attrs: None,
         }
     }
 
@@ -1265,6 +1329,7 @@ mod tests {
             extension: String::new(),
             cached_size: String::new(),
             cached_date: String::new(),
+            attrs: None,
         }
     }
 
@@ -1562,10 +1627,10 @@ mod tests {
         std::fs::write(&file_path, "hello").unwrap();
 
         let entries = crate::file_item::read_directory(&dir);
-        assert!(!any_entry_size_changed(&entries), "should not detect change before modification");
+        assert!(!any_entry_changed(&entries), "should not detect change before modification");
 
         std::fs::write(&file_path, "hello world - bigger").unwrap();
-        assert!(any_entry_size_changed(&entries), "should detect size change");
+        assert!(any_entry_changed(&entries), "should detect size change");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1612,7 +1677,7 @@ mod tests {
         // The target growing is only visible by stat()ing through the link,
         // which the UI-thread poll must never do
         std::fs::write(&target, "hello world - bigger").unwrap();
-        assert!(!any_entry_size_changed(&[link]));
+        assert!(!any_entry_changed(&[link]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1759,6 +1824,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
+    #[test]
+    fn attribute_columns_fit_and_leave_room_for_the_name() {
+        let (char_w, date_w, mode_w) = (12.0, 130.0, 90.0);
+        // Hidden: the usual four columns
+        let cols = Columns::new(590.0, char_w, date_w, None);
+        assert!(cols.size_right_x.is_some() && cols.date_x.is_some());
+        assert!(cols.mode_x.is_none() && cols.owner_x.is_none());
+        // Shown: a wide panel has room for all of them, a narrow one gives up
+        // the date, then the size
+        for (width, size, date) in [(1200.0, true, true), (610.0, true, false), (520.0, false, false)] {
+            let cols = Columns::new(width, char_w, date_w, Some(mode_w));
+            assert_eq!((cols.size_right_x.is_some(), cols.date_x.is_some()), (size, date), "{width}");
+            assert!(cols.name_w >= char_w * 12.0, "{width}: name is {}", cols.name_w);
+            assert!(cols.owner_x.unwrap() + cols.owner_w - cols.pad <= width + 0.01, "{width}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_change_is_noticed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("chmod");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let entries = read_directory(&dir);
+        assert!(!any_entry_changed(&entries));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(any_entry_changed(&entries));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ── column headers ──
 
     #[test]
@@ -1774,8 +1871,8 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.columns(2, |cols| {
-                        egui::Frame::default().show(&mut cols[0], |ui| left.ui(ui, true, "left_panel"));
-                        egui::Frame::default().show(&mut cols[1], |ui| right.ui(ui, false, "right_panel"));
+                        egui::Frame::default().show(&mut cols[0], |ui| left.ui(ui, true, "left_panel", None));
+                        egui::Frame::default().show(&mut cols[1], |ui| right.ui(ui, false, "right_panel", None));
                     });
                 });
             });

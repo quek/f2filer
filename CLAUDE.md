@@ -41,6 +41,8 @@ nix build                            # パッケージ（サンドボックス�
 - コピー/移動先に同名ファイルがある場合は上書き確認ダイアログを表示
 - コピー/移動の一括処理では、選択内の同名の項目（再帰検索の結果など別フォルダ由来）が互いを置き換えない: `keyboard::start_transfer` が重複名（`file_ops::duplicate_name`。Windows は大文字小文字を区別しない）を事前に拒否し、バッチ側でも `BatchOutputs` が同じバッチで作ったエントリへの上書きを項目ごとに拒否する（unix では dev/ino も照合）。上書き確認は既存のエントリに対するもので、前の項目を置き換えると移動では元ファイルが失われる
 - レイアウトは `ui.columns(2, ...)` を使用（`ui.horizontal` + `ui.vertical` は高さが正しく配分されない）。`ui.columns` の子 UI は同じ `ui.id()` を持つので、パネル内のウィジェット ID はパネルごとに salt する（`panel_id.with(...)`。左右で衝突すると片方のクリックがもう片方にも効きうる。debug ビルドでは赤い警告が出る）
+- `-` でパネルの左右分割と上下分割を切り替える（`Config::stacked_panels`、全タブ共通）。上下は `stacked_panes`（`ui.columns` と同じく2つの子 UI を渡す）。ドロップ先のパネルの判定は画面の中央ではなく、最後に描いた2枚目のパネルの位置（`F2App::second_pane`）で行う（タブバーやログがあると上下の境界は画面の中央にない）
+- パーミッション/所有者の列（`x`、Linux のみ）は `F2App::attributes` が Some の間だけ全パネルに表示し、保存しない。`FileItem::attrs` は一覧の lstat の結果をそのまま持つ（追加の I/O なし。解決済みのリンクはサイズと同じくリンク先のもの）。uid/gid の名前は表示を始めるたびに `/etc/passwd`・`/etc/group` をバックグラウンドで読み、届くまでは番号を出す。列の配置は `panel::Columns` でヘッダーと行が共有し、名前の幅が足りなければ日付、次にサイズの列を隠す（`ui.columns` の子はクリップされないので、はみ出すと隣のパネルに重なる）。パーミッションの変更はフォルダの mtime を変えないので、2 秒ごとのサイズ監視で一緒に比較する（フォルダとリンクは対象外で、Ctrl+R で更新）
 - ファイルリストのカラムは `allocate_ui_with_layout` で配置制御（`add_sized` は中央揃えになるため使わない）
 - 長いファイル名は中央省略で表示（`truncate_middle_px` 関数）。文字幅は `ui.fonts()` でグリフ幅を実測して動的に計算（プロポーショナルフォント対応）
 - フィルターにフォーカス中はキーボードショートカットを無効化（`filter_has_focus` フラグ）
@@ -57,7 +59,7 @@ nix build                            # パッケージ（サンドボックス�
 - 長いファイル名・パスはピクセルベースの中央省略で表示（`truncate_middle_px` 関数）。フォント毎のグリフ幅を `ui.fonts(|f| f.glyph_width(&font_id, c))` で実測し、プロポーショナルフォントでも正確に省略位置を計算
 - カラムヘッダー（Name, Ext, Size, Date）はデータ行と同じ親UIスコープで `painter().text()` により描画（`ui.horizontal()` 内で描画すると座標空間が異なり位置がずれる）
 - 日付カラム幅は固定値ではなく、実際のフォントで "0000-00-00 00:00" を `layout_no_wrap` でレンダリングして動的に計算
-- フォントサイズは `+`/`-` キーで動的に変更可能（8〜40pt、デフォルト16pt）。`apply_font_size()` で Small/Body/Monospace/Button/Heading を比率で一括設定
+- フォントサイズは `Alt++`/`Alt+-` キーで動的に変更可能（8〜40pt、デフォルト16pt）。`apply_font_size()` で Small/Body/Monospace/Button/Heading を比率で一括設定
 - ウィンドウ位置・サイズは毎フレーム `viewport().outer_rect` / `inner_rect` で追跡し、config保存時に永続化
 - 登録ディレクトリはカスタムショートカットキー付き（デフォルト: ディレクトリ名の先頭文字）
 - 音声プレビュー（WAV/OGG/AIFF）は再生（rodio ストリーミング）と波形読み込み（バックグラウンドスレッド）を分離して即時再生
@@ -84,7 +86,7 @@ nix build                            # パッケージ（サンドボックス�
 - winit は画面 `(0,0)` に無題・可視の補助ウィンドウ `"Winit Thread Event Target"`（リサイズ中の WM_PAINT 受信用）を生成する。マウスホバーでフォーカス環境で外部から `WinActivate "ahk_exe f2filer.exe"` するとこの**無題ウィンドウを掴むことがあり**、OS がアクティブ化先ウィンドウ中心へカーソルを移すため、カーソルが画面左上 `(8,8)` へ飛ぶ。**f2filer 側でこの補助ウィンドウを `SW_HIDE`/移動して潰してはいけない**——`WinWait` が掴んだ直後に消えて `WinActivate` が `"Target window not found"` で破綻する。正しい対処は AHK 側でタイトル名指し（`WinWait "f2filer ahk_exe f2filer.exe"`）でメイン（class `Window Class`, title `f2filer`）を掴ませること。カーソルがアクティブ化先へ移るのは OS の正しい挙動なので f2filer 側の修正は不要
 - ディレクトリ毎のカーソル位置は `cursor_history` でファイル名ベースで保存し、再訪・再起動時に復元。`cursor_dirty` で変更追跡し、両パネル間の上書きを防止。`loading_old_name` は上方向移動時のみ設定
 - タブ機能は `TabState` 構造体に左右パネル＋プレビュー状態をグループ化。`F2App` は `Vec<TabState>` + `active_tab: usize` を持ち、`active_panel()` / `inactive_panel()` はアクティブタブ経由で委譲。タブバーは2つ以上のタブがあるときのみ `TopBottomPanel::top("tab_bar")` で表示。タブ切替時は前タブの音声/動画プレビューを停止。Config の `tabs: Vec<TabConfig>` で永続化し、空なら `last_left_dir`/`last_right_dir` でフォールバック（後方互換）
-- キーバインドは `keybind.rs` で一元管理。`Action` enum (44アクション) と `KeyBinding` (キー+修飾キー) の組み合わせで定義。`KeyBindings::defaults()` でハードコードされたデフォルトを定義し、`config.json` の `keybindings_override` で部分上書きが可能。`is_action_pressed(action, &InputState)` で統一的にキー判定。ダイアログ固有キー（y/n、ドライブレター等）は対象外でハードコードのまま
+- キーバインドは `keybind.rs` で一元管理。`Action` enum と `KeyBinding` (キー+修飾キー) の組み合わせで定義。`KeyBindings::defaults()` でハードコードされたデフォルトを定義し、`config.json` の `keybindings_override` で部分上書きが可能。`is_action_pressed(action, &InputState)` で統一的にキー判定。ダイアログ固有キー（y/n、ドライブレター等）は対象外でハードコードのまま
 - Settings ダイアログはタブ式（Font / Keybindings）。`SettingsSection` enum で切替。Keybindings タブではアクション一覧を表示し、Enter で選択→キー入力でバインド変更。競合検出・確認ダイアログ付き。`d` キーでデフォルトに戻す
 - egui Window のスクロールは `.vscroll(true)` を Window 自体に設定するのが最も安定。内側に独自 ScrollArea を配置すると、スクロール位置の永続化やサイズ計算で問題が起きやすい
 - egui の `key_pressed()` はイベントを消費しないため、同一フレームで複数箇所が true を返す。サブモードで Escape を処理する場合は `input_mut(|i| i.consume_key(...))` を使い、外側のダイアログ閉じ処理にイベントが伝播しないようにする

@@ -34,6 +34,9 @@ pub(crate) enum UiMessage {
     /// Enter on a symlink whose target was not known: whether `path`
     /// (listed in `dir`) is a directory (`keyboard::open_link`).
     OpenLink { dir: PathBuf, path: PathBuf, is_dir: bool },
+    /// Names for the owner column.
+    #[cfg(not(windows))]
+    AccountNames(file_item::AccountNames),
 }
 
 #[derive(PartialEq)]
@@ -370,6 +373,12 @@ pub struct F2App {
     window_size: Option<egui::Vec2>,
     pub(crate) undo_history: UndoHistory,
     skip_next_drop: bool,
+    /// Where the right (or lower) panel was last drawn, to tell which panel a
+    /// drop is over.
+    second_pane: egui::Rect,
+    /// The permissions and owner columns are shown while this is Some, with
+    /// these names for the ids (none until they have been read).
+    attributes: Option<file_item::AccountNames>,
     pub(crate) sort_pending: bool,
     pub(crate) keybindings: KeyBindings,
     operation_log: VecDeque<String>,
@@ -508,6 +517,8 @@ impl F2App {
             config,
             undo_history: UndoHistory::new(),
             skip_next_drop: false,
+            second_pane: egui::Rect::NOTHING,
+            attributes: None,
             sort_pending: false,
             keybindings,
             operation_log: VecDeque::new(),
@@ -570,10 +581,32 @@ impl F2App {
                 UiMessage::OpenLink { dir, path, is_dir } => {
                     crate::keyboard::open_link(self, ctx, dir, path, is_dir);
                 }
+                #[cfg(not(windows))]
+                UiMessage::AccountNames(names) => {
+                    // Unless the columns were hidden again meanwhile
+                    if let Some(shown) = &mut self.attributes {
+                        *shown = names;
+                    }
+                }
             }
         }
         // Before this frame's key handling, which an open dialog then holds off
         self.dialog.open_queued_message();
+    }
+
+    /// Show or hide the permissions and owner columns of all panels.
+    #[cfg(not(windows))]
+    pub(crate) fn toggle_attributes(&mut self, ctx: &egui::Context) {
+        if self.attributes.take().is_some() {
+            return;
+        }
+        self.attributes = Some(file_item::AccountNames::default());
+        self.spawn_ui_task(ctx, || Some(UiMessage::AccountNames(crate::shell::load_account_names())));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn toggle_attributes(&mut self, _ctx: &egui::Context) {
+        self.set_status("Permissions / owner columns are only available on Linux");
     }
 
     pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
@@ -931,18 +964,17 @@ impl F2App {
     }
 
     fn handle_file_drop(&mut self, ctx: &egui::Context) {
-        // Determine which panel the pointer is over (left half vs right half)
-        let screen_rect = ctx.content_rect();
+        // Determine which panel the pointer is over
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-        let is_left_half = pointer_pos
-            .map(|p| p.x < screen_rect.center().x)
-            .unwrap_or(true);
+        let is_first_pane = pointer_pos.is_none_or(|p| {
+            if self.config.stacked_panels { p.y < self.second_pane.min.y } else { p.x < self.second_pane.min.x }
+        });
 
         // Hover highlight
         let hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let tab = &mut self.tabs[self.active_tab];
-        tab.left_panel.drop_highlight = hovered_files && is_left_half;
-        tab.right_panel.drop_highlight = hovered_files && !is_left_half;
+        tab.left_panel.drop_highlight = hovered_files && is_first_pane;
+        tab.right_panel.drop_highlight = hovered_files && !is_first_pane;
 
         // Process dropped files
         let dropped_files: Vec<std::path::PathBuf> = ctx.input(|i| {
@@ -963,7 +995,7 @@ impl F2App {
         }
 
         let tab = &mut self.tabs[self.active_tab];
-        let dest_panel = if is_left_half {
+        let dest_panel = if is_first_pane {
             &mut tab.left_panel
         } else {
             &mut tab.right_panel
@@ -1339,7 +1371,7 @@ impl eframe::App for F2App {
             });
         }
 
-        // Central panel: two file panels side by side
+        // Central panel: two file panels, side by side or stacked
         #[cfg(windows)]
         let main_hwnd = crate::drag_drop::window_hwnd(frame);
         let mut drag_error: Option<String> = None;
@@ -1349,6 +1381,7 @@ impl eframe::App for F2App {
             let tab = &mut self.tabs[self.active_tab];
             let active = tab.active;
             let has_preview = tab.shows_preview_pane();
+            let attrs = self.attributes.as_ref();
             let left_panel = &mut tab.left_panel;
             let right_panel = &mut tab.right_panel;
             let text_preview = &tab.text_preview;
@@ -1362,7 +1395,9 @@ impl eframe::App for F2App {
                 .filter(|load| load.is_slow())
                 .map(|load| load.name.as_str());
 
-            ui.columns(2, |columns| {
+            let mut second_pane = egui::Rect::NOTHING;
+            let draw_panes = |columns: &mut [egui::Ui]| {
+                second_pane = columns[1].max_rect();
                 // Left panel
                 let is_active = active == ActivePanel::Left;
                 egui::Frame::default()
@@ -1395,7 +1430,7 @@ impl eframe::App for F2App {
                                 paint_drop_highlight(ui);
                             }
                         } else {
-                            left_panel.ui(ui, is_active, "left_panel");
+                            left_panel.ui(ui, is_active, "left_panel", attrs);
                         }
                     });
 
@@ -1431,10 +1466,16 @@ impl eframe::App for F2App {
                                 paint_drop_highlight(ui);
                             }
                         } else {
-                            right_panel.ui(ui, is_active, "right_panel");
+                            right_panel.ui(ui, is_active, "right_panel", attrs);
                         }
                     });
-            });
+            };
+            if self.config.stacked_panels {
+                stacked_panes(ui, draw_panes);
+            } else {
+                ui.columns(2, draw_panes);
+            }
+            self.second_pane = second_pane;
 
             // Click on inactive panel → switch active panel
             let mut switch_to = None;
@@ -1637,6 +1678,28 @@ fn default_dir() -> PathBuf {
             PathBuf::from("/")
         }
     })
+}
+
+/// Like `ui.columns(2, …)`, but one above the other: two equally tall panes
+/// of the full width.
+fn stacked_panes(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut [egui::Ui])) {
+    let area = ui.available_rect_before_wrap();
+    let spacing = ui.spacing().item_spacing.y;
+    let height = ((area.height() - spacing) / 2.0).max(0.0);
+    let mut panes = [0.0, height + spacing].map(|offset| {
+        let rect = egui::Rect::from_min_size(area.min + egui::vec2(0.0, offset), egui::vec2(area.width(), height));
+        let mut pane = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down_justified(egui::Align::LEFT)),
+        );
+        // In a very low window the upper panel must not draw over the lower one
+        pane.shrink_clip_rect(rect);
+        pane.set_width(rect.width());
+        pane
+    });
+    add_contents(&mut panes);
+    ui.advance_cursor_after_rect(area);
 }
 
 fn paint_drop_highlight(ui: &mut egui::Ui) {

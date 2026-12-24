@@ -285,6 +285,8 @@ pub(crate) fn handle_keyboard(app: &mut F2App, ctx: &egui::Context) {
         refresh: kb.is_action_pressed(Action::Refresh, i),
         quit: kb.is_action_pressed(Action::Quit, i),
         toggle_hidden: kb.is_action_pressed(Action::ToggleHidden, i),
+        toggle_attributes: kb.is_action_pressed(Action::ToggleAttributes, i),
+        toggle_split: kb.is_action_pressed(Action::ToggleSplit, i),
         toggle_preview: kb.is_action_pressed(Action::TogglePreview, i),
         sync_opposite_panel: kb.is_action_pressed(Action::SyncOppositePanel, i),
         copy_path_clipboard: kb.is_action_pressed(Action::CopyPathClipboard, i),
@@ -359,6 +361,8 @@ struct ActionFlags {
     refresh: bool,
     quit: bool,
     toggle_hidden: bool,
+    toggle_attributes: bool,
+    toggle_split: bool,
     toggle_preview: bool,
     sync_opposite_panel: bool,
     copy_path_clipboard: bool,
@@ -956,6 +960,19 @@ fn handle_misc_keys(app: &mut F2App, ctx: &egui::Context, a: &ActionFlags) {
         let show = !app.active_panel().show_hidden;
         app.active_panel_mut().show_hidden = show;
         app.active_panel_mut().refresh();
+    }
+
+    // Toggle the permissions and owner columns
+    if a.toggle_attributes {
+        app.toggle_attributes(ctx);
+    }
+
+    // Panels side by side / one above the other
+    if a.toggle_split {
+        app.config.stacked_panels = !app.config.stacked_panels;
+        app.config.save();
+        // The lists scroll to their cursor by the height they were last drawn with
+        ctx.request_repaint();
     }
 
     // Toggle preview mode

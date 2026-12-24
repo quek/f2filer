@@ -45,6 +45,9 @@ pub struct Config {
     pub font_path: Option<String>,
     #[serde(default)]
     pub font_size: Option<f32>,
+    /// The two panels one above the other instead of side by side.
+    #[serde(default)]
+    pub stacked_panels: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keybindings_override: Option<HashMap<Action, Vec<KeyBinding>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -70,6 +73,7 @@ impl Default for Config {
             dir_access_order: Vec::new(),
             font_path: None,
             font_size: None,
+            stacked_panels: false,
             keybindings_override: None,
             tabs: Vec::new(),
             active_tab: 0,

@@ -986,7 +986,7 @@ pub fn file_properties_text(path: &Path) -> String {
     let _ = writeln!(
         out,
         "Permissions: {} ({:04o})",
-        mode_string(mode, meta.is_dir()),
+        crate::file_item::mode_string(mode),
         mode & 0o7777
     );
     let _ = writeln!(out, "Owner: {}", id_label(lookup_id_name("/etc/passwd", meta.uid()), meta.uid()));
@@ -1028,27 +1028,6 @@ fn file_type_label(meta: &fs::Metadata) -> &'static str {
     }
 }
 
-/// `ls -l` style permission bits, including setuid/setgid/sticky.
-fn mode_string(mode: u32, is_dir: bool) -> String {
-    let mut s = String::with_capacity(10);
-    s.push(if is_dir { 'd' } else { '-' });
-    let special = [(0o4000, 's', 'S'), (0o2000, 's', 'S'), (0o1000, 't', 'T')];
-    for (i, shift) in [6u32, 3, 0].into_iter().enumerate() {
-        let bits = (mode >> shift) & 0o7;
-        s.push(if bits & 0o4 != 0 { 'r' } else { '-' });
-        s.push(if bits & 0o2 != 0 { 'w' } else { '-' });
-        let (flag, with_x, without_x) = special[i];
-        let exec = bits & 0o1 != 0;
-        s.push(match (mode & flag != 0, exec) {
-            (true, true) => with_x,
-            (true, false) => without_x,
-            (false, true) => 'x',
-            (false, false) => '-',
-        });
-    }
-    s
-}
-
 /// Name for a uid/gid from a passwd/group style file (`name:x:id:...`).
 /// Local files only: directory services are not consulted.
 fn lookup_id_name(file: &str, id: u32) -> Option<String> {
@@ -1057,12 +1036,31 @@ fn lookup_id_name(file: &str, id: u32) -> Option<String> {
 }
 
 fn parse_id_name(text: &str, id: u32) -> Option<String> {
-    text.lines().find_map(|line| {
+    id_names(text).find_map(|(entry_id, name)| (entry_id == id).then(|| name.to_string()))
+}
+
+/// The (id, name) pairs of a passwd/group style file.
+fn id_names(text: &str) -> impl Iterator<Item = (u32, &str)> {
+    text.lines().filter_map(|line| {
         let mut fields = line.split(':');
-        let name = fields.next()?;
-        let entry_id: u32 = fields.nth(1)?.parse().ok()?;
-        (entry_id == id && !name.is_empty()).then(|| name.to_string())
+        let name = fields.next().filter(|name| !name.is_empty())?;
+        Some((fields.nth(1)?.parse().ok()?, name))
     })
+}
+
+/// All local user and group names, for the owner column. Reads files: call it
+/// off the UI thread.
+pub fn load_account_names() -> crate::file_item::AccountNames {
+    let load = |file: &str| {
+        let text = fs::read_to_string(file).unwrap_or_default();
+        let mut names = std::collections::HashMap::new();
+        for (id, name) in id_names(&text) {
+            // The first entry for an id wins, as in getpwuid()
+            names.entry(id).or_insert_with(|| name.to_string());
+        }
+        names
+    };
+    crate::file_item::AccountNames { users: load("/etc/passwd"), groups: load("/etc/group") }
 }
 
 fn id_label(name: Option<String>, id: u32) -> String {
@@ -2653,15 +2651,6 @@ Terminal=true
     fn strip_trailing_cr_removes_crlf_residue() {
         assert_eq!(strip_trailing_cr(PathBuf::from("/a/b.txt\r")), PathBuf::from("/a/b.txt"));
         assert_eq!(strip_trailing_cr(PathBuf::from("/a/b.txt")), PathBuf::from("/a/b.txt"));
-    }
-
-    #[test]
-    fn mode_string_matches_ls() {
-        assert_eq!(mode_string(0o100644, false), "-rw-r--r--");
-        assert_eq!(mode_string(0o40755, true), "drwxr-xr-x");
-        assert_eq!(mode_string(0o104755, false), "-rwsr-xr-x");
-        assert_eq!(mode_string(0o41777, true), "drwxrwxrwt");
-        assert_eq!(mode_string(0o102640, false), "-rw-r-S---");
     }
 
     #[test]

@@ -111,6 +111,7 @@ mod tests {
             extension: ext.to_string(),
             cached_size: String::new(),
             cached_date: String::new(),
+            attrs: None,
         }
     }
 
@@ -128,6 +129,7 @@ mod tests {
             extension: String::new(),
             cached_size: String::new(),
             cached_date: String::new(),
+            attrs: None,
         }
     }
 

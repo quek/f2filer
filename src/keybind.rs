@@ -47,6 +47,8 @@ pub enum Action {
     Quit,
     ToggleHidden,
     TogglePreview,
+    ToggleAttributes,
+    ToggleSplit,
     SyncOppositePanel,
     CopyPathClipboard,
     ShowHelp,
@@ -120,6 +122,8 @@ pub const ACTION_DISPLAY_ORDER: &[Action] = &[
     Action::TogglePreview,
     Action::Refresh,
     Action::ToggleHidden,
+    Action::ToggleAttributes,
+    Action::ToggleSplit,
     Action::CommandMode,
     Action::FontSizeUp,
     Action::FontSizeDown,
@@ -174,6 +178,8 @@ impl Action {
             Action::Quit => "Quit",
             Action::ToggleHidden => "Toggle hidden files",
             Action::TogglePreview => "Preview (text/image/audio/video)",
+            Action::ToggleAttributes => if cfg!(windows) { "Toggle permissions / owner (Linux only)" } else { "Toggle permissions / owner" },
+            Action::ToggleSplit => "Split side by side / stacked",
             Action::SyncOppositePanel => "Sync opposite panel",
             Action::CopyPathClipboard => "Copy file path to clipboard",
             Action::ShowHelp => "This help",
@@ -307,6 +313,8 @@ fn capitalize_key_name(s: &str) -> String {
         "comma" => ",".to_string(),
         "period" => ".".to_string(),
         "minus" => "-".to_string(),
+        "plus" => "+".to_string(),
+        "equals" => "=".to_string(),
         other => {
             let mut c = other.chars();
             match c.next() {
@@ -542,10 +550,25 @@ impl KeyBindings {
             Action::Redo,
             vec![kb("z", false, true, false)], // Shift+Z
         );
-        b.insert(Action::FontSizeUp, vec![kb_text("+")]);
+        b.insert(
+            Action::FontSizeUp,
+            vec![
+                kb("plus", false, false, true),   // Alt++ (numpad)
+                kb("plus", false, true, true),    // Alt++ where + is typed with Shift
+                kb("equals", false, false, true), // the same key without Shift (US layout)
+            ],
+        );
         b.insert(
             Action::FontSizeDown,
+            vec![kb("minus", false, false, true)], // Alt+-
+        );
+        b.insert(
+            Action::ToggleSplit,
             vec![kb("minus", false, false, false)],
+        );
+        b.insert(
+            Action::ToggleAttributes,
+            vec![kb("x", false, false, false)],
         );
         b.insert(
             Action::Settings,
@@ -668,6 +691,8 @@ fn parse_egui_key(s: &str) -> Option<egui::Key> {
         "comma" => Some(egui::Key::Comma),
         "period" => Some(egui::Key::Period),
         "minus" => Some(egui::Key::Minus),
+        "plus" => Some(egui::Key::Plus),
+        "equals" => Some(egui::Key::Equals),
         "backspace" => Some(egui::Key::Backspace),
         "f1" => Some(egui::Key::F1),
         "f2" => Some(egui::Key::F2),
@@ -731,6 +756,8 @@ fn egui_key_to_string(key: egui::Key) -> String {
         egui::Key::Comma => "comma",
         egui::Key::Period => "period",
         egui::Key::Minus => "minus",
+        egui::Key::Plus => "plus",
+        egui::Key::Equals => "equals",
         egui::Key::Backspace => "backspace",
         egui::Key::F1 => "f1",
         egui::Key::F2 => "f2",
@@ -767,6 +794,44 @@ mod tests {
                 action
             );
         }
+    }
+
+    #[test]
+    fn default_bindings_do_not_conflict() {
+        // The sort sub-keys only apply after the sort key
+        let sort_keys = [Action::SortByName, Action::SortByExtension, Action::SortBySize, Action::SortByDate];
+        let mut seen = HashMap::new();
+        for (action, bindings) in KeyBindings::defaults().bindings {
+            if sort_keys.contains(&action) {
+                continue;
+            }
+            for binding in bindings {
+                assert!(binding.parse_key().is_some(), "{binding:?} names no key");
+                if let Some(other) = seen.insert(binding.clone(), action) {
+                    panic!("{} is bound to both {action:?} and {other:?}", binding.display());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn font_size_and_split_keys_are_told_apart() {
+        let pressed = |key: egui::Key, modifiers: egui::Modifiers| {
+            let ctx = egui::Context::default();
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let _ = ctx.run(egui::RawInput { modifiers, events: vec![event], ..Default::default() }, |_| {});
+            let kb = KeyBindings::defaults();
+            [Action::FontSizeUp, Action::FontSizeDown, Action::ToggleSplit]
+                .into_iter()
+                .filter(|&a| ctx.input(|i| kb.is_action_pressed(a, i)))
+                .collect::<Vec<_>>()
+        };
+        let (none, alt, shift) = (egui::Modifiers::NONE, egui::Modifiers::ALT, egui::Modifiers::SHIFT);
+        assert_eq!(pressed(egui::Key::Minus, none), [Action::ToggleSplit]);
+        assert_eq!(pressed(egui::Key::Minus, alt), [Action::FontSizeDown]);
+        assert_eq!(pressed(egui::Key::Plus, alt), [Action::FontSizeUp]);
+        assert_eq!(pressed(egui::Key::Plus, alt | shift), [Action::FontSizeUp]);
+        assert_eq!(pressed(egui::Key::Plus, shift), []);
     }
 
     #[test]

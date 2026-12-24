@@ -1,10 +1,80 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use parking_lot::Mutex;
 use std::time::{Duration, SystemTime};
 
 use eframe::egui;
+
+/// Unix permissions and ownership of an entry.
+#[cfg_attr(windows, allow(dead_code))] // never constructed there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnixAttrs {
+    /// st_mode: file type and permission bits.
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl UnixAttrs {
+    /// None on Windows, which has no such attributes.
+    #[cfg(unix)]
+    pub fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(UnixAttrs { mode: metadata.mode(), uid: metadata.uid(), gid: metadata.gid() })
+    }
+
+    #[cfg(not(unix))]
+    pub fn of(_metadata: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
+/// User and group names by id, for the owner column.
+#[derive(Default)]
+pub struct AccountNames {
+    pub users: HashMap<u32, String>,
+    pub groups: HashMap<u32, String>,
+}
+
+impl AccountNames {
+    /// "user:group", with the number of an id that has no name.
+    pub fn owner_label(&self, attrs: &UnixAttrs) -> String {
+        let label = |names: &HashMap<u32, String>, id: u32| {
+            names.get(&id).cloned().unwrap_or_else(|| id.to_string())
+        };
+        format!("{}:{}", label(&self.users, attrs.uid), label(&self.groups, attrs.gid))
+    }
+}
+
+/// `ls -l` style file type and permission bits, including setuid/setgid/sticky.
+pub fn mode_string(mode: u32) -> String {
+    let mut s = String::with_capacity(10);
+    s.push(match mode & 0o170000 {
+        0o040000 => 'd',
+        0o120000 => 'l',
+        0o010000 => 'p',
+        0o140000 => 's',
+        0o060000 => 'b',
+        0o020000 => 'c',
+        _ => '-',
+    });
+    let special = [(0o4000, 's', 'S'), (0o2000, 's', 'S'), (0o1000, 't', 'T')];
+    for (i, shift) in [6u32, 3, 0].into_iter().enumerate() {
+        let bits = (mode >> shift) & 0o7;
+        s.push(if bits & 0o4 != 0 { 'r' } else { '-' });
+        s.push(if bits & 0o2 != 0 { 'w' } else { '-' });
+        let (flag, with_x, without_x) = special[i];
+        let exec = bits & 0o1 != 0;
+        s.push(match (mode & flag != 0, exec) {
+            (true, true) => with_x,
+            (true, false) => without_x,
+            (false, true) => 'x',
+            (false, false) => '-',
+        });
+    }
+    s
+}
 
 #[derive(Clone, Debug)]
 pub struct FileItem {
@@ -28,6 +98,8 @@ pub struct FileItem {
     pub extension: String,
     pub cached_size: String,
     pub cached_date: String,
+    /// Like `size`, a resolved symlink's are its target's.
+    pub attrs: Option<UnixAttrs>,
 }
 
 impl FileItem {
@@ -91,6 +163,7 @@ impl FileItem {
             extension,
             cached_size,
             cached_date,
+            attrs: UnixAttrs::of(metadata),
         })
     }
 
@@ -160,6 +233,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owner_label_falls_back_to_the_id() {
+        let names = AccountNames {
+            users: HashMap::from([(1000, "alice".to_string())]),
+            groups: HashMap::from([(100, "users".to_string())]),
+        };
+        assert_eq!(names.owner_label(&UnixAttrs { mode: 0, uid: 1000, gid: 100 }), "alice:users");
+        assert_eq!(names.owner_label(&UnixAttrs { mode: 0, uid: 7, gid: 8 }), "7:8");
+    }
+
+    #[test]
+    fn mode_string_matches_ls() {
+        assert_eq!(mode_string(0o100644), "-rw-r--r--");
+        assert_eq!(mode_string(0o40755), "drwxr-xr-x");
+        assert_eq!(mode_string(0o104755), "-rwsr-xr-x");
+        assert_eq!(mode_string(0o41777), "drwxrwxrwt");
+        assert_eq!(mode_string(0o102640), "-rw-r-S---");
+        assert_eq!(mode_string(0o120777), "lrwxrwxrwx");
+        assert_eq!(mode_string(0o010600), "prw-------");
+    }
+
+    #[test]
     fn format_size_bytes() {
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(1), "1 B");
@@ -200,6 +294,7 @@ mod tests {
             extension: String::new(),
             cached_size: String::new(),
             cached_date: String::new(),
+            attrs: None,
         }
     }
 
