@@ -83,6 +83,8 @@ cargo build
 cargo run
 ```
 
+`make clean-keep-release` は `target/` から release の実行ファイル以外（debug ビルドと中間生成物）をすべて削除します。次のビルドは最初からになります。
+
 ### Nix（NixOS など）
 
 ```bash
