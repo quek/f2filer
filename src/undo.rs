@@ -334,7 +334,7 @@ fn still_in_trash(_item: &trash::TrashItem) -> bool {
 /// restored as gone. Returns how many items were not found in the trash;
 /// when that is all of them, the undo can never succeed (`UndoError::Gone`).
 fn restore_from_trash(paths: &mut Vec<PathBuf>) -> Result<usize, UndoError> {
-    let mut trash_items: Vec<Option<trash::TrashItem>> = trash::os_limited::list()
+    let mut trash_items: Vec<Option<trash::TrashItem>> = file_ops::list_trash_holding(paths)
         .map_err(|e| format!("Failed to list trash: {}", e))?
         .into_iter()
         .map(Some)

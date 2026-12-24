@@ -1295,6 +1295,7 @@ dependencies = [
  "tar",
  "tempfile",
  "trash",
+ "urlencoding",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

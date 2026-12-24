@@ -818,6 +818,20 @@ fn mount_inside<'a>(path: &Path, mounts: &'a [PathBuf]) -> Option<&'a Path> {
 /// it, which makes trash use the home trash.
 #[cfg(target_os = "linux")]
 fn volume_trash(topdir: &Path) -> Option<PathBuf> {
+    if let Some(existing) = existing_volume_trashes(topdir).into_iter().next() {
+        return Some(existing);
+    }
+    let own = topdir.join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
+    match fs::create_dir(&own) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+        // Created, or trash fails the same way before moving anything
+        _ => Some(own),
+    }
+}
+
+/// The user's trashes on the mount at `topdir`, in the order trash prefers them.
+#[cfg(target_os = "linux")]
+fn existing_volume_trashes(topdir: &Path) -> Vec<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
     let uid = rustix::process::getuid().as_raw().to_string();
@@ -826,18 +840,112 @@ fn volume_trash(topdir: &Path) -> Option<PathBuf> {
     let shared_valid = fs::symlink_metadata(&shared).is_ok_and(|meta| {
         meta.is_dir() && meta.permissions().mode() & STICKY_BIT != 0
     });
-    if shared_valid && shared.join(&uid).is_dir() {
-        return Some(shared.join(uid));
-    }
     let own = topdir.join(format!(".Trash-{uid}"));
-    if own.is_dir() {
-        return Some(own);
+    shared_valid
+        .then(|| shared.join(&uid))
+        .into_iter()
+        .chain([own])
+        .filter(|dir| dir.is_dir())
+        .collect()
+}
+
+/// The items in the trashes that can hold `paths`, deleted from there.
+///
+/// Not `trash::os_limited::list`: that looks for a trash on every mount, and
+/// blocks for as long as any of them does not answer (an autofs mount of a
+/// server that is switched off).
+#[cfg(target_os = "linux")]
+pub fn list_trash_holding(paths: &[PathBuf]) -> Result<Vec<trash::TrashItem>, String> {
+    let mounts = read_mount_dirs().map_err(|e| format!("Cannot read the mount table: {e}"))?;
+    Ok(trashes_holding(paths, &mounts)
+        .iter()
+        .flat_map(|(trash, topdir)| read_trash_records(trash, topdir))
+        .collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn list_trash_holding(_paths: &[PathBuf]) -> Result<Vec<trash::TrashItem>, String> {
+    trash::os_limited::list().map_err(|e| e.to_string())
+}
+
+/// The trashes `paths` can have been moved to: the home trash and those of the
+/// mounts they were on. Each comes with the folder its relative records are
+/// relative to.
+#[cfg(target_os = "linux")]
+fn trashes_holding(paths: &[PathBuf], mounts: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    let mut topdirs: Vec<&Path> = Vec::new();
+    for path in paths {
+        // trash resolved the parent folder, which may be gone by now
+        let resolved = path.parent().and_then(|dir| canonicalize_existing_prefix(dir).ok());
+        for dir in [Some(path.as_path()), resolved.as_deref()].into_iter().flatten() {
+            let topdir = mount_topdir(dir, mounts);
+            if !topdirs.contains(&topdir) {
+                topdirs.push(topdir);
+            }
+        }
     }
-    match fs::create_dir(&own) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
-        // Created, or trash fails the same way before moving anything
-        _ => Some(own),
+    let home = home_trash_dir().and_then(|dir| Some((dir.clone(), dir.parent()?.to_path_buf())));
+    home.into_iter()
+        .chain(topdirs.into_iter().flat_map(|topdir| {
+            existing_volume_trashes(topdir).into_iter().map(|trash| (trash, topdir.to_path_buf()))
+        }))
+        .collect()
+}
+
+/// The items recorded in `trash`. A record that cannot be read is skipped.
+#[cfg(target_os = "linux")]
+fn read_trash_records(trash: &Path, topdir: &Path) -> Vec<trash::TrashItem> {
+    let Ok(records) = fs::read_dir(trash.join("info")) else {
+        return Vec::new(); // nothing was ever trashed there
+    };
+    records
+        .flatten()
+        // Opening a FIFO would block
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|entry| {
+            let (path, time_deleted) = parse_trash_record(&fs::read(entry.path()).ok()?)?;
+            let path = topdir.join(path); // an absolute path stays as it is
+            Some(trash::TrashItem {
+                id: entry.path().into(),
+                name: path.file_name()?.to_owned(),
+                original_parent: path.parent()?.to_path_buf(),
+                time_deleted,
+            })
+        })
+        .collect()
+}
+
+/// The original path and the deletion time (-1 if unknown) in a `.trashinfo`
+/// file. The first of repeated keys counts, as the specification says.
+#[cfg(target_os = "linux")]
+fn parse_trash_record(record: &[u8]) -> Option<(PathBuf, i64)> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut lines = record.split(|&b| b == b'\n').map(<[u8]>::trim_ascii);
+    if lines.next()? != b"[Trash Info]" {
+        return None;
     }
+    let (mut path, mut date) = (None, None);
+    for line in lines {
+        let Some(eq) = line.iter().position(|&b| b == b'=') else { continue };
+        let (key, value) = (line[..eq].trim_ascii(), line[eq + 1..].trim_ascii());
+        match key {
+            b"Path" => path = path.or(Some(value)),
+            b"DeletionDate" => date = date.or(Some(value)),
+            _ => {}
+        }
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_vec(urlencoding::decode_binary(path?).into_owned()));
+    // A relative path must not lead out of the trash's mount
+    if path.is_relative() && path.components().any(|c| c == std::path::Component::ParentDir) {
+        return None;
+    }
+    let time_deleted = date
+        .and_then(|date| std::str::from_utf8(date).ok())
+        .and_then(|date| chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S").ok())
+        .and_then(|date| date.and_local_timezone(chrono::Local).earliest())
+        .map_or(-1, |date| date.timestamp());
+    Some((path, time_deleted))
 }
 
 /// Fail with `PermissionDenied` unless the user may move `item` out of
@@ -3349,6 +3457,48 @@ pub(crate) mod tests {
             .unwrap_or_default();
         names.sort();
         names
+    }
+
+    /// Undo must not look at mounts the deleted items were not on: one that
+    /// does not answer would block it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_trashes_of_the_deleted_items_are_read() {
+        let work = tempfile::tempdir().unwrap();
+        let work = work.path().canonicalize().unwrap();
+        let (drive, other) = (work.join("drive"), work.join("other"));
+        let own = format!(".Trash-{}", rustix::process::getuid().as_raw());
+        for dir in [&drive, &other] {
+            fs::create_dir_all(dir.join(&own)).unwrap();
+        }
+        std::os::unix::fs::symlink(&drive, work.join("link")).unwrap();
+        let mounts = [drive.clone(), other.clone(), PathBuf::from("/")];
+        // Also through a symlink, and when the item's folder is gone
+        for path in [drive.join("a.txt"), work.join("link/a.txt"), drive.join("gone/deeper/a.txt")] {
+            let trashes = trashes_holding(&[path.clone()], &mounts);
+            assert!(trashes.contains(&(drive.join(&own), drive.clone())), "{path:?}: {trashes:?}");
+            assert!(!trashes.iter().any(|(trash, _)| trash.starts_with(&other)), "{path:?}: {trashes:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trash_records_are_parsed() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = |record: &str| parse_trash_record(record.as_bytes()).map(|(path, _)| path);
+        // Escaped bytes need not be UTF-8, '=' may occur in a name, the first key counts
+        let parsed = path("[Trash Info]\nPath=/d/a%20b=%FF\nDeletionDate=2026-12-24T11:00:00\nPath=/x\n");
+        assert_eq!(parsed.unwrap().as_os_str().as_bytes(), b"/d/a b=\xff");
+        let time = |date: &str| {
+            parse_trash_record(format!("[Trash Info]\nPath=/a\nDeletionDate={date}\n").as_bytes()).unwrap().1
+        };
+        assert_eq!(time("2026-12-24T11:00:05") - time("2026-12-24T11:00:00"), 5);
+        assert_eq!(time("yesterday"), -1);
+        // Relative to the trash's mount, never out of it
+        assert_eq!(path("[Trash Info]\nPath=dir/a\n"), Some("dir/a".into()));
+        assert_eq!(path("[Trash Info]\nPath=../a\n"), None);
+        assert_eq!(path("Path=/a\n"), None);
+        assert_eq!(path("[Trash Info]\n"), None);
     }
 
     #[cfg(target_os = "linux")]

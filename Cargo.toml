@@ -48,6 +48,8 @@ wl-clipboard-rs = { version = "0.9", default-features = false }
 # Who owns the X11 clipboard (X-Resource client PIDs), to tell f2filer's own
 # copy from another application's; the version arboard uses
 x11rb = { version = "0.13", features = ["res"] }
+# Decodes the paths in trash records; the version trash uses
+urlencoding = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
