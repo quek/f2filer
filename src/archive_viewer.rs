@@ -1,11 +1,10 @@
-use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
 use crate::file_item::format_size;
-use crate::file_ops::decode_zip_entry_name;
+use crate::file_ops::{decode_zip_entry_name, open_tar_stream};
 
 /// Maximum number of entries to list in archive preview.
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
@@ -138,23 +137,8 @@ fn list_zip_contents(path: &Path, cancel: &AtomicBool) -> Option<String> {
 fn list_tar_contents(path: &Path, cancel: &AtomicBool) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
 
-    let name_lower = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.to_lowercase())
-        .unwrap_or_default();
-    let is_gzip = name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz");
-    let is_xz = name_lower.ends_with(".tar.xz") || name_lower.ends_with(".txz");
-
-    let mut archive = if is_gzip {
-        let decoder = flate2::read::GzDecoder::new(file);
-        tar::Archive::new(Box::new(decoder) as Box<dyn Read>)
-    } else if is_xz {
-        let decoder = xz2::read::XzDecoder::new(file);
-        tar::Archive::new(Box::new(decoder) as Box<dyn Read>)
-    } else {
-        tar::Archive::new(Box::new(file) as Box<dyn Read>)
-    };
+    let name = path.file_name()?.to_string_lossy();
+    let mut archive = tar::Archive::new(open_tar_stream(file, &name).ok()?);
 
     let entries = archive.entries().ok()?;
 

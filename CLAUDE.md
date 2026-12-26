@@ -96,7 +96,7 @@ nix build                            # パッケージ（サンドボックス�
 - egui ダイアログのサイズ制御: `constrain(true)` は位置とサイズ両方を制限する。`default_width`/`default_height` は初回表示時のみ適用（以降は egui が記憶）。`set_min_width` はリサイズの下限を強制するため `default_width` を使う。スクロールが必要なダイアログは Window の `.vscroll(true)` に統一し、内側 ScrollArea は使わない
 - ステータスバーのメッセージは `set_status()` / `set_status_error()` で設定。エラーメッセージは赤太字（`Color32::from_rgb(255, 80, 80)`）で表示。`status_message` フィールドに直接代入しないこと
 - プレビューのサイズ制限: テキスト 1MB (`MAX_PREVIEW_BYTES`)、アーカイブ 10,000件 (`MAX_ARCHIVE_ENTRIES`)、音声スキャン 5秒、画像 200MB (`MAX_IMAGE_FILE_SIZE`)
-- 2段階解凍: `.tar.gz`/`.tar.xz` に対して `u` → 外側の圧縮のみ解除（`.tar` 生成）、`Alt+U` → 一括展開。出力ファイル名の計算は `file_ops::stream_decompress_output_name()` に一元化
+- 2段階解凍: `.tar.gz`/`.tar.xz` に対して `u` → 外側の圧縮のみ解除（`.tar` 生成）、`Alt+U` → 一括展開。出力ファイル名の計算は `file_ops::stream_decompress_output_name()` に一元化。圧縮形式は拡張子ではなく先頭のマジックで判定する（`file_ops::open_tar_stream`、プレビューと共通）——ブラウザが `Content-Encoding: gzip` を解いて保存すると、`.tar.gz` という名前の無圧縮 tar になる。どのマジックにも一致しないときだけ拡張子で決める（壊れたファイルを tar として通さない）
 - Config のデシリアライズ後に `sanitize()` でバリデーション。`font_size`（8〜40、有限値）、ウィンドウサイズ（100以上、有限値）、座標（有限値）を検証し、不正値は `None` にリセット
 - ファイルリストとカラムヘッダーの文字は `paint_row_text()` で**ベースライン基準**（行の中心線から 0.35em 下）に配置する。`Align2::*_CENTER` はフォントの行ボックスを中央に置くだけで、アセント/ディセントが偏ったフォント（IBM Plex Sans JP は行ボックス 2em・ベースラインが上から 0.88em）では文字が半行上にずれ先頭行が欠ける。Linux のフォントは fontconfig 次第なので任意のフォントで成り立つ配置にする（Meiryo では従来位置と 0.5px 以内）
 

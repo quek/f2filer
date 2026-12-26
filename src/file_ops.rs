@@ -2271,6 +2271,39 @@ fn xz_decoder<R: Read>(reader: R) -> xz2::read::XzDecoder<R> {
     xz2::read::XzDecoder::new_multi_decoder(reader)
 }
 
+/// The tar stream inside `file`, named `name`. The compression is told by the
+/// content: a browser that undoes a `Content-Encoding: gzip` saves a plain tar
+/// under the name `.tar.gz`. The extension decides only for unknown content,
+/// so that a damaged archive fails in its decoder instead of passing as a tar.
+pub fn open_tar_stream(mut file: fs::File, name: &str) -> std::io::Result<Box<dyn Read + Send>> {
+    const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
+    const XZ_MAGIC: &[u8] = b"\xfd7zXZ\0";
+    const TAR_MAGIC: &[u8] = b"ustar";
+    const TAR_MAGIC_OFFSET: usize = 257;
+
+    let mut head = Vec::new();
+    Read::by_ref(&mut file)
+        .take((TAR_MAGIC_OFFSET + TAR_MAGIC.len()) as u64)
+        .read_to_end(&mut head)?;
+    std::io::Seek::rewind(&mut file)?;
+
+    let lower = name.to_lowercase();
+    let is_tar = head.get(TAR_MAGIC_OFFSET..) == Some(TAR_MAGIC);
+    Ok(if head.starts_with(GZIP_MAGIC) {
+        Box::new(gzip_decoder(file))
+    } else if head.starts_with(XZ_MAGIC) {
+        Box::new(xz_decoder(file))
+    } else if is_tar {
+        Box::new(file)
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Box::new(gzip_decoder(file))
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        Box::new(xz_decoder(file))
+    } else {
+        Box::new(file)
+    })
+}
+
 pub fn decompress_tar_with_progress(
     tar_path: &Path,
     dest_dir: &Path,
@@ -2311,16 +2344,12 @@ pub fn decompress_tar_with_progress(
         }
     };
 
-    // Detect compression by extension
-    let is_gzip = lower.ends_with(".tar.gz") || lower.ends_with(".tgz");
-    let is_xz = lower.ends_with(".tar.xz") || lower.ends_with(".txz");
-
-    let mut archive = if is_gzip {
-        tar::Archive::new(Box::new(gzip_decoder(file)) as Box<dyn Read + Send>)
-    } else if is_xz {
-        tar::Archive::new(Box::new(xz_decoder(file)) as Box<dyn Read + Send>)
-    } else {
-        tar::Archive::new(Box::new(file) as Box<dyn Read + Send>)
+    let mut archive = match open_tar_stream(file, file_name) {
+        Ok(stream) => tar::Archive::new(stream),
+        Err(e) => {
+            progress.finish(format!("Error: {}", e), Vec::new(), Some(e.to_string()), None);
+            return;
+        }
     };
     // tar applies each entry's mode as it is (fchmod ignores the umask), and
     // an archive's 0777 would leave folders writable by everyone: mask it with
@@ -2461,10 +2490,7 @@ pub fn decompress_stream_with_progress(
         progress.finish("Error: unsupported format".to_string(), Vec::new(), Some("Unsupported format".to_string()), None);
         return;
     }
-    let lower = file_name.to_lowercase();
-
     let output_path = dest_dir.join(&output_name);
-    let is_gzip = lower.ends_with(".tar.gz") || lower.ends_with(".tgz");
 
     let file = match fs::File::open(path) {
         Ok(f) => f,
@@ -2480,10 +2506,12 @@ pub fn decompress_stream_with_progress(
         s.total = if file_size > 0 { (file_size / 8192) as usize } else { 0 };
     }
 
-    let mut reader: Box<dyn Read> = if is_gzip {
-        Box::new(gzip_decoder(file))
-    } else {
-        Box::new(xz_decoder(file))
+    let mut reader = match open_tar_stream(file, file_name) {
+        Ok(stream) => stream,
+        Err(e) => {
+            progress.finish(format!("Error: {}", e), Vec::new(), Some(e.to_string()), None);
+            return;
+        }
     };
 
     let mut out = match fs::File::create(&output_path) {
@@ -5000,6 +5028,39 @@ pub(crate) mod tests {
         assert!(state_error(&p).is_some());
         assert!(!tmp.path().join("x.tar").exists());
     }
+
+    #[test]
+    fn tar_compression_is_told_by_content() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, "a.txt", &b"hello"[..]).unwrap();
+        let plain = builder.into_inner().unwrap();
+        let mut enc = xz2::write::XzEncoder::new(Vec::new(), 1);
+        enc.write_all(&plain).unwrap();
+        let xz = enc.finish().unwrap();
+
+        for data in [&plain, &gzip_bytes(&plain), &xz] {
+            for name in ["x.tar.gz", "x.tgz", "x.tar.xz", "x.txz"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().join(name);
+                fs::write(&path, data).unwrap();
+
+                let p = progress();
+                decompress_stream_with_progress(&path, tmp.path(), &p);
+                assert_eq!(state_error(&p), None, "{name}");
+                assert_eq!(fs::read(tmp.path().join("x.tar")).unwrap(), plain, "{name}");
+
+                let p = progress();
+                decompress_tar_with_progress(&path, tmp.path(), &p);
+                assert_eq!(state_error(&p), None, "{name}");
+                assert_eq!(fs::read_to_string(tmp.path().join("x/a.txt")).unwrap(), "hello");
+            }
+        }
+        assert_gunzip_fails(b"neither gzip nor tar", "unknown content");
+    }
+
 
     /// `u` on gzip data that must fail: an error, and no partial output
     fn assert_gunzip_fails(data: &[u8], what: &str) {
