@@ -1018,17 +1018,9 @@ fn handle_misc_keys(app: &mut F2App, ctx: &egui::Context, a: &ActionFlags) {
         app.active_panel_mut().focus_filter = true;
     }
 
-    // Recursive search toggle
+    // Recursive search, or back to its filter to refine it
     if a.recursive_search {
-        let panel = app.active_panel_mut();
-        if panel.recursive_filter {
-            panel.exit_recursive_search();
-            app.update_preview(ctx);
-        } else {
-            panel.recursive_filter = true;
-            panel.focus_filter = true;
-            panel.start_recursive_search(ctx);
-        }
+        app.active_panel_mut().open_recursive_search(ctx);
     }
 
     // Exit recursive search mode (when filter doesn't have focus)

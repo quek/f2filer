@@ -10,6 +10,7 @@ use eframe::egui;
 use crate::file_item::{
     mode_string, read_directory, read_directory_recursive_streaming, AccountNames, FileItem, LinkLookups, UnixAttrs,
 };
+use crate::name_filter::NameFilter;
 use crate::sort::{sort_entries, SortKey, SortOrder};
 
 /// Display width of a character (2 for CJK/fullwidth, 1 otherwise).
@@ -494,19 +495,13 @@ impl FilePanel {
     }
 
     fn rebuild_filter(&mut self) {
-        let filter_lower = self.filter.to_lowercase();
+        let name_filter = NameFilter::new(&self.filter);
         self.filtered_indices = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                if !self.show_hidden && item.is_hidden {
-                    return false;
-                }
-                if filter_lower.is_empty() {
-                    return true;
-                }
-                item.name.to_lowercase().contains(&filter_lower)
+                (self.show_hidden || !item.is_hidden) && name_filter.matches(&item.name)
             })
             .map(|(i, _)| i)
             .collect();
@@ -557,7 +552,17 @@ impl FilePanel {
         self.sort_history.insert(dir, (self.sort_key, self.sort_order));
     }
 
-    pub fn start_recursive_search(&mut self, ctx: &egui::Context) {
+    /// Start a recursive search. If one is already open, keep its results and
+    /// filter text and only return to the filter input.
+    pub fn open_recursive_search(&mut self, ctx: &egui::Context) {
+        self.focus_filter = true;
+        if !self.recursive_filter {
+            self.recursive_filter = true;
+            self.start_recursive_search(ctx);
+        }
+    }
+
+    fn start_recursive_search(&mut self, ctx: &egui::Context) {
         self.is_searching = true;
         self.entries.clear();
         self.filtered_indices.clear();
@@ -1006,6 +1011,16 @@ impl FilePanel {
                 ui.label("Filter:");
             }
             let filter_id = panel_id.with("filter");
+            // Alt+key is a shortcut, not text: Alt+F pressed again in the input
+            // would replace the selected text with "f". (AltGr is Ctrl+Alt on
+            // Windows and not reported as Alt on Linux.)
+            if ui.memory(|m| m.has_focus(filter_id)) {
+                ui.input_mut(|i| {
+                    if i.modifiers.alt && !i.modifiers.ctrl {
+                        i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                    }
+                });
+            }
             let mut filter = self.filter.clone();
             let output = egui::TextEdit::singleline(&mut filter)
                 .id(filter_id)
@@ -1486,6 +1501,23 @@ mod tests {
         panel.remove_paths(&[PathBuf::from("/root/a.txt")]);
 
         // b.rs and c.txt remain; filter "txt" shows only c.txt
+        assert_eq!(panel.entries.len(), 2);
+        assert_eq!(panel.visible_count(), 1);
+    }
+
+    #[test]
+    fn reopening_recursive_search_keeps_filter_and_results() {
+        let mut panel = make_recursive_panel(vec![
+            make_item("a.txt", "/root/a.txt"),
+            make_item("b.rs", "/root/sub/b.rs"),
+        ]);
+        panel.set_filter("txt".to_string());
+
+        panel.open_recursive_search(&egui::Context::default());
+
+        assert!(panel.recursive_filter);
+        assert!(panel.focus_filter);
+        assert_eq!(panel.filter, "txt");
         assert_eq!(panel.entries.len(), 2);
         assert_eq!(panel.visible_count(), 1);
     }

@@ -20,6 +20,7 @@ flate2 = "1"
 xz2 = "0.1"
 parking_lot = "0.12"
 encoding_rs = "0.8"
+regex = "1"
 resvg = "0.47"
 # Validates fonts before egui gets them (epaint panics on a font it cannot
 # parse); already in the tree through epaint

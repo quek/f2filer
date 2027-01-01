@@ -12,6 +12,7 @@ mod file_item;
 mod file_ops;
 mod keybind;
 mod keyboard;
+mod name_filter;
 mod panel;
 #[cfg(windows)]
 mod shell;
