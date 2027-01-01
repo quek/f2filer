@@ -218,7 +218,7 @@ pub(crate) fn handle_keyboard(app: &mut F2App, ctx: &egui::Context) {
 
     let kb = &app.keybindings;
 
-    // Sort chord: s then n/e/s/d
+    // Sort chord: s then n/e/s/d/r
     if app.sort_pending {
         // Wait for a key press event (ignore mouse/pointer events)
         let any_key = ctx.input(|i| {
@@ -239,12 +239,16 @@ pub(crate) fn handle_keyboard(app: &mut F2App, ctx: &egui::Context) {
                 Some(crate::sort::SortKey::Size)
             } else if kb.is_action_pressed(Action::SortByDate, i) {
                 Some(crate::sort::SortKey::Date)
+            } else if kb.is_action_pressed(Action::SortRandom, i) {
+                Some(crate::sort::SortKey::random())
             } else {
                 None // Unrecognized key cancels sort mode
             }
         });
         if let Some(key) = sort_key {
             app.active_panel_mut().set_sort(key);
+            // The cursor is on another file now
+            app.update_preview(ctx);
         }
         return;
     }

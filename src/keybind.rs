@@ -75,6 +75,7 @@ pub enum Action {
     SortByExtension,
     SortBySize,
     SortByDate,
+    SortRandom,
 }
 
 /// Display order used for help text and settings UI.
@@ -139,6 +140,7 @@ pub const ACTION_DISPLAY_ORDER: &[Action] = &[
     Action::SortByExtension,
     Action::SortBySize,
     Action::SortByDate,
+    Action::SortRandom,
 ];
 
 impl Action {
@@ -199,11 +201,12 @@ impl Action {
             Action::CloseTab => "Close tab",
             Action::PrevTab => "Previous tab",
             Action::NextTab => "Next tab",
-            Action::SortMode => "Sort mode (then n/e/s/d)",
+            Action::SortMode => "Sort mode (then n/e/s/d/r)",
             Action::SortByName => "Sort by name",
             Action::SortByExtension => "Sort by extension",
             Action::SortBySize => "Sort by size",
             Action::SortByDate => "Sort by date",
+            Action::SortRandom => "Shuffle (again for a new order)",
         }
     }
 }
@@ -354,6 +357,7 @@ impl KeyBindings {
                     | Action::SortByExtension
                     | Action::SortBySize
                     | Action::SortByDate
+                    | Action::SortRandom
             ) {
                 continue;
             }
@@ -603,6 +607,10 @@ impl KeyBindings {
             Action::SortByDate,
             vec![kb("d", false, false, false)],
         );
+        b.insert(
+            Action::SortRandom,
+            vec![kb("r", false, false, false)],
+        );
 
         KeyBindings { bindings: b }
     }
@@ -799,7 +807,8 @@ mod tests {
     #[test]
     fn default_bindings_do_not_conflict() {
         // The sort sub-keys only apply after the sort key
-        let sort_keys = [Action::SortByName, Action::SortByExtension, Action::SortBySize, Action::SortByDate];
+        let sort_keys =
+            [Action::SortByName, Action::SortByExtension, Action::SortBySize, Action::SortByDate, Action::SortRandom];
         let mut seen = HashMap::new();
         for (action, bindings) in KeyBindings::defaults().bindings {
             if sort_keys.contains(&action) {

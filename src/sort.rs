@@ -1,3 +1,5 @@
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
+
 use crate::file_item::FileItem;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6,6 +8,16 @@ pub enum SortKey {
     Extension,
     Size,
     Date,
+    /// Shuffled files. The order is a function of the seed and the name, so
+    /// re-sorting (the automatic refresh, arriving search results) keeps it.
+    Random { seed: u64 },
+}
+
+impl SortKey {
+    /// A new shuffle, different from any before.
+    pub fn random() -> Self {
+        SortKey::Random { seed: RandomState::new().hash_one(()) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +42,8 @@ pub fn sort_to_string(key: SortKey, order: SortOrder) -> String {
         SortKey::Extension => 'e',
         SortKey::Size => 's',
         SortKey::Date => 'd',
+        // Without the seed: shuffled anew on the next start
+        SortKey::Random { .. } => 'r',
     };
     let o = match order {
         SortOrder::Ascending => '+',
@@ -46,6 +60,7 @@ pub fn sort_from_string(s: &str) -> Option<(SortKey, SortOrder)> {
         'e' => SortKey::Extension,
         's' => SortKey::Size,
         'd' => SortKey::Date,
+        'r' => SortKey::random(),
         _ => return None,
     };
     let order = match chars.next()? {
@@ -58,6 +73,19 @@ pub fn sort_from_string(s: &str) -> Option<(SortKey, SortOrder)> {
 
 pub fn sort_entries(entries: &mut [FileItem], key: SortKey, order: SortOrder) {
     if entries.is_empty() {
+        return;
+    }
+
+    if let SortKey::Random { seed } = key {
+        // Folders stay first and by name, to still be found
+        entries.sort_by_cached_key(|e| {
+            if e.is_dir {
+                return (false, 0, e.name.to_lowercase());
+            }
+            let mut hasher = DefaultHasher::new();
+            (seed, &e.name).hash(&mut hasher);
+            (true, hasher.finish(), String::new())
+        });
         return;
     }
 
@@ -82,6 +110,7 @@ pub fn sort_entries(entries: &mut [FileItem], key: SortKey, order: SortOrder) {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             SortKey::Size => a.size.cmp(&b.size),
             SortKey::Date => a.modified.cmp(&b.modified),
+            SortKey::Random { .. } => unreachable!("sorted above"),
         };
 
         match order {
@@ -234,6 +263,30 @@ mod tests {
         sort_entries(&mut entries, SortKey::Name, SortOrder::Ascending);
         assert_eq!(entries[0].name, "apple.txt");
         assert_eq!(entries[1].name, "Banana.txt");
+    }
+
+    #[test]
+    fn random_sort_shuffles_files_by_seed_and_keeps_folders_first() {
+        let sorted = |key| {
+            let mut entries: Vec<FileItem> = (0..50).map(|i| make_file(&format!("{i:02}"), "", 0, 0)).collect();
+            entries.insert(10, make_dir("b_dir"));
+            entries.push(make_dir("a_dir"));
+            sort_entries(&mut entries, key, SortOrder::Ascending);
+            entries.into_iter().map(|e| e.name).collect::<Vec<_>>()
+        };
+        let (first, second) = (SortKey::random(), SortKey::random());
+        assert_ne!(first, second);
+        assert_eq!(sorted(first), sorted(first));
+        assert_ne!(sorted(first), sorted(second));
+        assert_ne!(sorted(first), sorted(SortKey::Name));
+        assert_eq!(sorted(first)[..2], ["a_dir", "b_dir"]);
+    }
+
+    #[test]
+    fn random_sort_is_saved_without_its_seed() {
+        let saved = sort_to_string(SortKey::random(), SortOrder::Ascending);
+        assert_eq!(saved, "r+");
+        assert!(matches!(sort_from_string(&saved), Some((SortKey::Random { .. }, SortOrder::Ascending))));
     }
 
     #[test]

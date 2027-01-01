@@ -386,7 +386,11 @@ impl FilePanel {
                 self.sort_key,
                 self.sort_order,
                 [
-                    format!("Name{}", indicator(SortKey::Name)),
+                    if matches!(self.sort_key, SortKey::Random { .. }) {
+                        "Name (rnd)".to_string()
+                    } else {
+                        format!("Name{}", indicator(SortKey::Name))
+                    },
                     format!("Ext{}", indicator(SortKey::Extension)),
                     format!("Size{}", indicator(SortKey::Size)),
                     format!("Date{}", indicator(SortKey::Date)),
@@ -544,12 +548,35 @@ impl FilePanel {
             self.sort_key = key;
             self.sort_order = SortOrder::Ascending;
         }
-        sort_entries(&mut self.entries, self.sort_key, self.sort_order);
-        self.rebuild_filter();
+        self.resort();
+        if matches!(key, SortKey::Random { .. }) {
+            // Start at the top of the new order: its first file
+            self.cursor = self
+                .filtered_indices
+                .iter()
+                .position(|&idx| !self.entries[idx].is_dir)
+                .unwrap_or(0);
+        }
         // Save sort state for this directory
         let dir = self.current_dir.clone();
         self.sort_dirty.insert(dir.clone());
         self.sort_history.insert(dir, (self.sort_key, self.sort_order));
+    }
+
+    /// Sort the entries, keeping the same files selected (`selected` holds
+    /// positions in `entries`).
+    fn resort(&mut self) {
+        let selected: HashSet<PathBuf> = self
+            .selected
+            .drain()
+            .filter_map(|idx| self.entries.get(idx).map(|e| e.path.clone()))
+            .collect();
+        sort_entries(&mut self.entries, self.sort_key, self.sort_order);
+        if !selected.is_empty() {
+            self.selected =
+                (0..self.entries.len()).filter(|&idx| selected.contains(&self.entries[idx].path)).collect();
+        }
+        self.rebuild_filter();
     }
 
     /// Start a recursive search. If one is already open, keep its results and
@@ -568,6 +595,10 @@ impl FilePanel {
         self.filtered_indices.clear();
         self.selected.clear();
         self.cursor = 0;
+        if matches!(self.sort_key, SortKey::Random { .. }) {
+            // Every search in a shuffled folder gives a new order
+            self.sort_key = SortKey::random();
+        }
 
         // Reset shared state
         self.search_sink = Arc::new(Mutex::new(Vec::new()));
@@ -599,8 +630,20 @@ impl FilePanel {
             }
             std::mem::take(&mut *lock)
         };
-        self.entries.append(&mut new_items);
-        self.rebuild_filter();
+        if matches!(self.sort_key, SortKey::Random { .. }) {
+            // Results arrive folder by folder: shuffle them into the others
+            let current = self.current_entry().map(|e| e.name.clone());
+            self.entries.append(&mut new_items);
+            self.resort();
+            // While the filter is typed, the cursor stays on the first match
+            self.cursor = current
+                .filter(|_| !self.filter_has_focus)
+                .and_then(|name| self.find_visible_by_name(&name))
+                .unwrap_or(0);
+        } else {
+            self.entries.append(&mut new_items);
+            self.rebuild_filter();
+        }
         if self.search_done.load(Ordering::Acquire) {
             self.is_searching = false;
         }
@@ -634,8 +677,7 @@ impl FilePanel {
         if let Some(&(key, order)) = self.sort_history.get(&self.current_dir) {
             self.sort_key = key;
             self.sort_order = order;
-            sort_entries(&mut self.entries, self.sort_key, self.sort_order);
-            self.rebuild_filter();
+            self.resort();
         }
     }
 
@@ -1503,6 +1545,64 @@ mod tests {
         // b.rs and c.txt remain; filter "txt" shows only c.txt
         assert_eq!(panel.entries.len(), 2);
         assert_eq!(panel.visible_count(), 1);
+    }
+
+    #[test]
+    fn sorting_keeps_the_same_files_selected() {
+        let items = (0..20).map(|i| make_item(&format!("{i:02}.txt"), &format!("/root/{i:02}.txt"))).collect();
+        let mut panel = make_recursive_panel(items);
+        panel.selected.extend([2, 5]);
+        // One of them is hidden by the filter when the order changes
+        panel.set_filter("02".to_string());
+        for key in [SortKey::Name, SortKey::random(), SortKey::random(), SortKey::Date] {
+            panel.set_sort(key);
+            let mut names: Vec<String> = panel.get_operation_targets().into_iter().map(|e| e.name).collect();
+            names.sort();
+            assert_eq!(names, ["02.txt", "05.txt"], "{key:?}");
+        }
+    }
+
+    #[test]
+    fn shuffling_puts_the_cursor_on_the_first_file() {
+        let mut dir = make_item("dir", "/root/dir");
+        dir.is_dir = true;
+        let mut items: Vec<FileItem> =
+            (0..50).map(|i| make_item(&format!("{i:02}.wav"), &format!("/root/{i:02}.wav"))).collect();
+        items.push(dir);
+        let mut panel = make_recursive_panel(items);
+        let firsts: HashSet<String> = (0..20)
+            .map(|_| {
+                panel.cursor = 30;
+                panel.set_sort(SortKey::random());
+                assert_eq!(panel.cursor, 1);
+                panel.current_entry().unwrap().name.clone()
+            })
+            .collect();
+        assert!(firsts.len() > 1, "always the same file first");
+    }
+
+    #[test]
+    fn shuffled_search_mixes_in_later_results() {
+        let item = |i: usize| make_item(&format!("{i:03}.wav"), &format!("/root/{i:03}.wav"));
+        let mut panel = make_recursive_panel((0..100).map(item).collect());
+        panel.set_sort(SortKey::random());
+        let current = panel.current_entry().unwrap().name.clone();
+        panel.toggle_select();
+
+        panel.search_sink.lock().extend((100..200).map(item));
+        panel.drain_search_results();
+
+        assert_eq!(panel.entries.len(), 200);
+        assert!(panel.entries[..100].iter().any(|e| e.name.as_str() >= "100"), "later results were only appended");
+        assert_eq!(panel.current_entry().unwrap().name, current);
+        assert_eq!(panel.get_operation_targets()[0].name, current);
+
+        // Typing the filter: the first match, not the one found first
+        panel.filter_has_focus = true;
+        panel.cursor = 50;
+        panel.search_sink.lock().push(item(200));
+        panel.drain_search_results();
+        assert_eq!(panel.cursor, 0);
     }
 
     #[test]
