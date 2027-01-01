@@ -9,8 +9,9 @@ pub enum NameFilter {
     Contains(String),
     Glob {
         regex: Regex,
-        /// The pattern has a `/`: match the whole relative path of a recursive
-        /// search result, not just its file name.
+        /// The pattern has a `/` or a `**` (which can match one): match the
+        /// whole relative path of a recursive search result, not just its
+        /// file name.
         whole_path: bool,
     },
 }
@@ -30,7 +31,7 @@ impl NameFilter {
                 .dot_matches_new_line(true)
                 .build()
             {
-                return Self::Glob { regex, whole_path: text.contains('/') };
+                return Self::Glob { regex, whole_path: text.contains('/') || text.contains("**") };
             }
         }
         Self::Contains(text.to_lowercase())
@@ -51,7 +52,8 @@ impl NameFilter {
 }
 
 /// Append `glob` to `out` as a regex. `at_start`: it begins a path component,
-/// the only place where `**` means any number of folders.
+/// where `**/` means any number of whole folders. Any other `**` is any text,
+/// `/` included.
 ///
 /// Translated here because globset matches bytes: its `?` is a third of a
 /// Japanese character, and it ignores case for ASCII only.
@@ -62,10 +64,6 @@ fn push_glob(glob: &str, mut at_start: bool, out: &mut String) {
             out.push_str("(?:[^/]+/)*");
             rest = after;
             continue;
-        }
-        if at_start && rest == "**" {
-            out.push_str(".*");
-            return;
         }
         if c == '{'
             && let Some((choices, after)) = rest[1..].split_once('}')
@@ -85,7 +83,7 @@ fn push_glob(glob: &str, mut at_start: bool, out: &mut String) {
         }
         match c {
             '*' => {
-                out.push_str("[^/]*");
+                out.push_str(if rest.starts_with("**") { ".*" } else { "[^/]*" });
                 rest = rest.trim_start_matches('*');
             }
             '?' => {
@@ -141,10 +139,23 @@ mod tests {
         assert!(!matches("**/xx/*.zip", "wxx/a.zip"));
         assert!(matches("xx/**", "xx/y/a.zip"));
         assert!(!matches("xx/**", "xxx/a.zip"));
-        assert!(!matches("xx/a**/b.zip", "xx/a/c/b.zip"));
         assert!(!matches("xx?a.zip*", "xx/a.zip"));
         // In a plain listing names have no folders
         assert!(matches("**/*.zip", "a.zip"));
+    }
+
+    #[test]
+    fn double_star_next_to_text_crosses_folders() {
+        for name in ["a/b-fill/c.wav", "a/b/c-fill.wav", "Fill.wav", "fill/x/y.wav"] {
+            assert!(matches("**fill**.wav", name), "{name}");
+        }
+        assert!(!matches("**fill**.wav", "a/fill/c.txt"));
+        assert!(!matches("**fill**.wav", "a/b/c.wav"));
+        // Anchored at the search root without the first `**`
+        assert!(matches("fill**.wav", "fill-a/b.wav"));
+        assert!(!matches("fill**.wav", "a/fill.wav"));
+        assert!(matches("xx/a**/b.zip", "xx/a1/c/b.zip"));
+        assert!(!matches("xx/a*/b.zip", "xx/a1/c/b.zip"));
     }
 
     #[test]
